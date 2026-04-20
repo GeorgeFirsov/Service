@@ -1,8 +1,23 @@
-﻿#include "ZIoVPO_service.h"
+﻿#define NOMINMAX
+
+#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2
+#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 0x00000800
+#endif
+
+#include "ZIoVPO_service.h"
 #include "ServiceControlRpc_h.h"
 
-#include <WtsApi32.h>
-#include <UserEnv.h>
+#include <windows.h>
+#include <wtsapi32.h>
+#include <userenv.h>
+#include <iphlpapi.h>
+#include <winhttp.h>
+#include <rpc.h>
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <ctime>
 #include <fstream>
 #include <mutex>
 #include <string>
@@ -12,6 +27,8 @@
 #pragma comment(lib, "Rpcrt4.lib")
 #pragma comment(lib, "Userenv.lib")
 #pragma comment(lib, "Wtsapi32.lib")
+#pragma comment(lib, "Winhttp.lib")
+#pragma comment(lib, "Iphlpapi.lib")
 
 SERVICE_STATUS g_ServiceStatus = {};
 SERVICE_STATUS_HANDLE g_StatusHandle = nullptr;
@@ -22,8 +39,24 @@ namespace
     constexpr wchar_t kServiceName[] = L"ZIoVPO_service";
     constexpr wchar_t kRpcProtocolSequence[] = L"ncalrpc";
     constexpr wchar_t kRpcEndpoint[] = L"ZIoVPO_ServiceControl";
-    constexpr wchar_t kApplicationExecutableName[] = L"Application.exe";
     constexpr wchar_t kApplicationPathFile[] = L"%PUBLIC%\\Documents\\ZIoVPO_ApplicationPath.txt";
+    constexpr wchar_t kServerBaseUrlEnvironment[] = L"ZIOVPO_SERVER_BASE_URL";
+    constexpr wchar_t kProductIdEnvironment[] = L"ZIOVPO_PRODUCT_ID";
+    constexpr wchar_t kDefaultServerBaseUrl[] = L"https://localhost:8080";
+
+    constexpr DWORD kHttpOk = 200;
+    constexpr DWORD kHttpUnauthorized = 401;
+    constexpr DWORD kHttpForbidden = 403;
+    constexpr DWORD kHttpNotFound = 404;
+    constexpr DWORD kHttpConflict = 409;
+
+    constexpr long kRpcSuccess = ERROR_SUCCESS;
+    constexpr long kRpcUnauthorized = ERROR_ACCESS_DENIED;
+    constexpr long kRpcNotFound = ERROR_NOT_FOUND;
+    constexpr long kRpcGenericFailure = ERROR_GEN_FAILURE;
+    constexpr long kRpcInvalidData = ERROR_INVALID_DATA;
+    constexpr long kRpcInvalidParameter = ERROR_INVALID_PARAMETER;
+    constexpr long kRpcLogonFailure = ERROR_LOGON_FAILURE;
 
     struct TrackedProcess
     {
@@ -32,9 +65,93 @@ namespace
         HANDLE processHandle = nullptr;
     };
 
+    struct AuthState
+    {
+        bool authenticated = false;
+        std::wstring username;
+        std::wstring accessToken;
+        std::wstring refreshToken;
+        std::time_t accessExpiry = 0;
+        std::time_t refreshExpiry = 0;
+        std::time_t nextRefreshAt = 0;
+    };
+
+    struct LicenseState
+    {
+        bool hasTicket = false;
+        bool blocked = true;
+        std::wstring endingDate;
+        long long ttlSeconds = 0;
+        std::time_t nextRefreshAt = 0;
+    };
+
+    struct UrlParts
+    {
+        bool secure = true;
+        INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT;
+        std::wstring host;
+        std::wstring basePath;
+    };
+
+    struct HttpResponse
+    {
+        bool transportOk = false;
+        DWORD transportError = ERROR_SUCCESS;
+        DWORD statusCode = 0;
+        std::wstring body;
+    };
+
     std::mutex g_TrackedProcessesMutex;
     std::vector<TrackedProcess> g_TrackedProcesses;
+
+    std::mutex g_StateMutex;
+    AuthState g_AuthState;
+    LicenseState g_LicenseState;
+
+    HANDLE g_AuthWorkerEvent = nullptr;
+    HANDLE g_LicenseWorkerEvent = nullptr;
+    HANDLE g_AuthWorkerThread = nullptr;
+    HANDLE g_LicenseWorkerThread = nullptr;
+
     volatile LONG g_StopRequested = 0;
+
+    std::time_t GetCurrentTimeUtc()
+    {
+        return std::time(nullptr);
+    }
+
+    std::wstring TrimCopy(const std::wstring& value)
+    {
+        size_t start = 0;
+        while (start < value.size() && iswspace(value[start]))
+        {
+            ++start;
+        }
+
+        size_t end = value.size();
+        while (end > start && iswspace(value[end - 1]))
+        {
+            --end;
+        }
+
+        return value.substr(start, end - start);
+    }
+
+    void SetOutputString(wchar_t* buffer, long bufferLength, const std::wstring& value)
+    {
+        if (buffer == nullptr || bufferLength <= 0)
+        {
+            return;
+        }
+
+        const size_t maxCopy = static_cast<size_t>(bufferLength - 1);
+        const size_t copyCount = value.size() < maxCopy ? value.size() : maxCopy;
+        if (copyCount > 0)
+        {
+            wmemcpy(buffer, value.c_str(), copyCount);
+        }
+        buffer[copyCount] = L'\0';
+    }
 
     std::wstring ExpandPath(const wchar_t* value)
     {
@@ -55,72 +172,64 @@ namespace
         return expanded;
     }
 
-    bool FileExists(const std::wstring& path)
+    std::wstring GetEnvironmentValue(const wchar_t* name)
     {
-        const DWORD attributes = GetFileAttributesW(path.c_str());
-        return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
-    }
-
-    std::wstring GetDirectoryFromPath(const std::wstring& path)
-    {
-        const size_t position = path.find_last_of(L"\\/");
-        if (position == std::wstring::npos)
+        DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
+        if (required == 0)
         {
             return L"";
         }
 
-        return path.substr(0, position);
+        std::wstring value(required, L'\0');
+        GetEnvironmentVariableW(name, value.data(), required);
+
+        while (!value.empty() && value.back() == L'\0')
+        {
+            value.pop_back();
+        }
+
+        return TrimCopy(value);
     }
 
-    std::wstring GetModuleDirectory()
+    std::wstring GetServerBaseUrl()
     {
-        wchar_t modulePath[MAX_PATH] = {};
-        if (GetModuleFileNameW(nullptr, modulePath, MAX_PATH) == 0)
+        const std::wstring value = GetEnvironmentValue(kServerBaseUrlEnvironment);
+        return value.empty() ? std::wstring(kDefaultServerBaseUrl) : value;
+    }
+
+    std::wstring GetProductId()
+    {
+        return GetEnvironmentValue(kProductIdEnvironment);
+    }
+
+    std::wstring GetApplicationPath()
+    {
+        const std::wstring path = ExpandPath(kApplicationPathFile);
+        if (path.empty())
         {
             return L"";
         }
 
-        return GetDirectoryFromPath(modulePath);
-    }
-
-    std::wstring ReadSavedApplicationPath()
-    {
-        const std::wstring configPath = ExpandPath(kApplicationPathFile);
-        if (configPath.empty())
-        {
-            return L"";
-        }
-
-        std::wifstream file(configPath);
+        std::wifstream file(path);
         if (!file.is_open())
         {
             return L"";
         }
 
-        std::wstring path;
-        std::getline(file, path);
-        return path;
+        std::wstring applicationPath;
+        std::getline(file, applicationPath);
+        return TrimCopy(applicationPath);
     }
 
-    std::wstring GetApplicationPath()
+    std::wstring GetDirectoryFromPath(const std::wstring& path)
     {
-        const std::wstring serviceDirectory = GetModuleDirectory();
-        if (!serviceDirectory.empty())
+        const size_t slashPos = path.find_last_of(L"\\/");
+        if (slashPos == std::wstring::npos)
         {
-            const std::wstring localCandidate = serviceDirectory + L"\\" + kApplicationExecutableName;
-            if (FileExists(localCandidate))
-            {
-                return localCandidate;
-            }
+            return L"";
         }
 
-        const std::wstring savedPath = ReadSavedApplicationPath();
-        if (FileExists(savedPath))
-        {
-            return savedPath;
-        }
-
-        return L"";
+        return path.substr(0, slashPos);
     }
 
     bool IsProcessRunning(HANDLE processHandle)
@@ -130,7 +239,8 @@ namespace
             return false;
         }
 
-        return WaitForSingleObject(processHandle, 0) == WAIT_TIMEOUT;
+        DWORD waitResult = WaitForSingleObject(processHandle, 0);
+        return waitResult == WAIT_TIMEOUT;
     }
 
     void CleanupTrackedProcesses()
@@ -307,6 +417,1105 @@ namespace
         WTSFreeMemory(sessionInfo);
     }
 
+    std::wstring Utf8ToWide(const std::string& utf8)
+    {
+        if (utf8.empty())
+        {
+            return L"";
+        }
+
+        const int required = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), nullptr, 0);
+        if (required <= 0)
+        {
+            return L"";
+        }
+
+        std::wstring wide(required, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), wide.data(), required);
+        return wide;
+    }
+
+    std::string WideToUtf8(const std::wstring& wide)
+    {
+        if (wide.empty())
+        {
+            return std::string();
+        }
+
+        const int required = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+        if (required <= 0)
+        {
+            return std::string();
+        }
+
+        std::string utf8(required, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), utf8.data(), required, nullptr, nullptr);
+        return utf8;
+    }
+
+    std::wstring JsonEscape(const std::wstring& value)
+    {
+        std::wstring result;
+        result.reserve(value.size() + 16);
+
+        for (wchar_t ch : value)
+        {
+            switch (ch)
+            {
+            case L'\\': result += L"\\\\"; break;
+            case L'\"': result += L"\\\""; break;
+            case L'\n': result += L"\\n"; break;
+            case L'\r': result += L"\\r"; break;
+            case L'\t': result += L"\\t"; break;
+            default: result += ch; break;
+            }
+        }
+
+        return result;
+    }
+
+    std::wstring BuildTransportErrorMessage(const wchar_t* operation, DWORD errorCode)
+    {
+        std::wstring message = operation;
+        message += L": transport error ";
+        message += std::to_wstring(errorCode);
+
+        wchar_t* systemMessage = nullptr;
+        const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS;
+        const DWORD length = FormatMessageW(flags,
+            nullptr,
+            errorCode,
+            0,
+            reinterpret_cast<LPWSTR>(&systemMessage),
+            0,
+            nullptr);
+
+        if (length > 0 && systemMessage != nullptr)
+        {
+            message += L" (";
+            message += TrimCopy(systemMessage);
+            message += L")";
+        }
+
+        if (systemMessage != nullptr)
+        {
+            LocalFree(systemMessage);
+        }
+
+        return message;
+    }
+
+    bool ParseBaseUrl(const std::wstring& url, UrlParts& parts)
+    {
+        std::wstring working = TrimCopy(url);
+        parts = {};
+
+        if (working.rfind(L"https://", 0) == 0)
+        {
+            parts.secure = true;
+            working.erase(0, 8);
+            parts.port = INTERNET_DEFAULT_HTTPS_PORT;
+        }
+        else if (working.rfind(L"http://", 0) == 0)
+        {
+            parts.secure = false;
+            working.erase(0, 7);
+            parts.port = INTERNET_DEFAULT_HTTP_PORT;
+        }
+        else
+        {
+            return false;
+        }
+
+        size_t slashPos = working.find(L'/');
+        std::wstring hostPort = slashPos == std::wstring::npos ? working : working.substr(0, slashPos);
+        parts.basePath = slashPos == std::wstring::npos ? L"" : working.substr(slashPos);
+
+        size_t colonPos = hostPort.find(L':');
+        if (colonPos == std::wstring::npos)
+        {
+            parts.host = hostPort;
+        }
+        else
+        {
+            parts.host = hostPort.substr(0, colonPos);
+            try
+            {
+                parts.port = static_cast<INTERNET_PORT>(std::stoi(hostPort.substr(colonPos + 1)));
+            }
+            catch (...)
+            {
+                return false;
+            }
+        }
+
+        if (parts.host.empty())
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    HttpResponse PostJson(const std::wstring& path, const std::wstring& jsonBody, const std::wstring& bearerToken)
+    {
+        HttpResponse response;
+        UrlParts urlParts;
+        if (!ParseBaseUrl(GetServerBaseUrl(), urlParts))
+        {
+            response.transportError = ERROR_INVALID_PARAMETER;
+            return response;
+        }
+
+        HINTERNET sessionHandle = WinHttpOpen(L"ZIoVPOService/1.0",
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS,
+            0);
+        if (sessionHandle == nullptr)
+        {
+            response.transportError = GetLastError();
+            return response;
+        }
+
+        DWORD secureProtocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(sessionHandle, WINHTTP_OPTION_SECURE_PROTOCOLS, &secureProtocols, sizeof(secureProtocols));
+
+        HINTERNET connectHandle = WinHttpConnect(sessionHandle, urlParts.host.c_str(), urlParts.port, 0);
+        if (connectHandle == nullptr)
+        {
+            response.transportError = GetLastError();
+            WinHttpCloseHandle(sessionHandle);
+            return response;
+        }
+
+        std::wstring fullPath = urlParts.basePath;
+        if (fullPath.empty())
+        {
+            fullPath = L"";
+        }
+
+        if (!path.empty())
+        {
+            if (fullPath.empty())
+            {
+                fullPath = path;
+            }
+            else
+            {
+                const bool baseEndsWithSlash = fullPath.back() == L'/';
+                const bool pathStartsWithSlash = path.front() == L'/';
+
+                if (baseEndsWithSlash && pathStartsWithSlash)
+                {
+                    fullPath.pop_back();
+                    fullPath += path;
+                }
+                else if (!baseEndsWithSlash && !pathStartsWithSlash)
+                {
+                    fullPath += L'/';
+                    fullPath += path;
+                }
+                else
+                {
+                    fullPath += path;
+                }
+            }
+        }
+
+        if (fullPath.empty())
+        {
+            fullPath = L"/";
+        }
+
+        const DWORD requestFlags = urlParts.secure ? WINHTTP_FLAG_SECURE : 0;
+        HINTERNET requestHandle = WinHttpOpenRequest(connectHandle,
+            L"POST",
+            fullPath.c_str(),
+            nullptr,
+            WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES,
+            requestFlags);
+        if (requestHandle == nullptr)
+        {
+            response.transportError = GetLastError();
+            WinHttpCloseHandle(connectHandle);
+            WinHttpCloseHandle(sessionHandle);
+            return response;
+        }
+
+        WinHttpSetTimeouts(requestHandle, 5000, 5000, 10000, 10000);
+
+        if (urlParts.secure)
+        {
+            DWORD securityFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
+                SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+                SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+            WinHttpSetOption(requestHandle, WINHTTP_OPTION_SECURITY_FLAGS, &securityFlags, sizeof(securityFlags));
+        }
+
+        std::wstring headers = L"Content-Type: application/json\r\nAccept: application/json\r\n";
+        if (!bearerToken.empty())
+        {
+            headers += L"Authorization: Bearer " + bearerToken + L"\r\n";
+        }
+
+        const std::string bodyUtf8 = WideToUtf8(jsonBody);
+        const DWORD bodyLength = static_cast<DWORD>(bodyUtf8.size());
+
+        const BOOL sendOk = WinHttpSendRequest(
+            requestHandle,
+            headers.c_str(),
+            static_cast<DWORD>(headers.length()),
+            WINHTTP_NO_REQUEST_DATA,
+            0,
+            bodyLength,
+            0);
+
+        if (!sendOk)
+        {
+            response.transportError = GetLastError();
+            WinHttpCloseHandle(requestHandle);
+            WinHttpCloseHandle(connectHandle);
+            WinHttpCloseHandle(sessionHandle);
+            return response;
+        }
+
+        if (bodyLength > 0)
+        {
+            DWORD written = 0;
+            if (!WinHttpWriteData(requestHandle, bodyUtf8.data(), bodyLength, &written) || written != bodyLength)
+            {
+                response.transportError = GetLastError();
+                WinHttpCloseHandle(requestHandle);
+                WinHttpCloseHandle(connectHandle);
+                WinHttpCloseHandle(sessionHandle);
+                return response;
+            }
+        }
+
+        if (!WinHttpReceiveResponse(requestHandle, nullptr))
+        {
+            response.transportError = GetLastError();
+            WinHttpCloseHandle(requestHandle);
+            WinHttpCloseHandle(connectHandle);
+            WinHttpCloseHandle(sessionHandle);
+            return response;
+        }
+
+        DWORD statusCode = 0;
+        DWORD size = sizeof(statusCode);
+        if (!WinHttpQueryHeaders(requestHandle,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &statusCode,
+            &size,
+            WINHTTP_NO_HEADER_INDEX))
+        {
+            response.transportError = GetLastError();
+            WinHttpCloseHandle(requestHandle);
+            WinHttpCloseHandle(connectHandle);
+            WinHttpCloseHandle(sessionHandle);
+            return response;
+        }
+
+        response.statusCode = statusCode;
+        response.transportOk = true;
+        response.transportError = ERROR_SUCCESS;
+
+        std::string responseBytes;
+        while (true)
+        {
+            DWORD available = 0;
+            if (!WinHttpQueryDataAvailable(requestHandle, &available))
+            {
+                response.transportError = GetLastError();
+                response.transportOk = false;
+                break;
+            }
+
+            if (available == 0)
+            {
+                break;
+            }
+
+            std::string chunk(available, '\0');
+            DWORD downloaded = 0;
+            if (!WinHttpReadData(requestHandle, chunk.data(), available, &downloaded))
+            {
+                response.transportError = GetLastError();
+                response.transportOk = false;
+                break;
+            }
+
+            if (downloaded == 0)
+            {
+                break;
+            }
+
+            chunk.resize(downloaded);
+            responseBytes += chunk;
+        }
+
+        response.body = Utf8ToWide(responseBytes);
+
+        WinHttpCloseHandle(requestHandle);
+        WinHttpCloseHandle(connectHandle);
+        WinHttpCloseHandle(sessionHandle);
+        return response;
+    }
+
+    bool ExtractJsonRawValue(const std::wstring& json, const std::wstring& key, std::wstring& rawValue)
+    {
+        const std::wstring quotedKey = L"\"" + key + L"\"";
+        size_t keyPos = json.find(quotedKey);
+        if (keyPos == std::wstring::npos)
+        {
+            return false;
+        }
+
+        size_t colonPos = json.find(L':', keyPos + quotedKey.size());
+        if (colonPos == std::wstring::npos)
+        {
+            return false;
+        }
+
+        size_t valuePos = colonPos + 1;
+        while (valuePos < json.size() && iswspace(json[valuePos]))
+        {
+            ++valuePos;
+        }
+
+        if (valuePos >= json.size())
+        {
+            return false;
+        }
+
+        if (json[valuePos] == L'\"')
+        {
+            ++valuePos;
+            std::wstring value;
+            bool escaped = false;
+            for (size_t index = valuePos; index < json.size(); ++index)
+            {
+                const wchar_t ch = json[index];
+                if (escaped)
+                {
+                    switch (ch)
+                    {
+                    case L'\"': value += L'\"'; break;
+                    case L'\\': value += L'\\'; break;
+                    case L'/': value += L'/'; break;
+                    case L'b': value += L'\b'; break;
+                    case L'f': value += L'\f'; break;
+                    case L'n': value += L'\n'; break;
+                    case L'r': value += L'\r'; break;
+                    case L't': value += L'\t'; break;
+                    default: value += ch; break;
+                    }
+                    escaped = false;
+                    continue;
+                }
+
+                if (ch == L'\\')
+                {
+                    escaped = true;
+                    continue;
+                }
+
+                if (ch == L'\"')
+                {
+                    rawValue = value;
+                    return true;
+                }
+
+                value += ch;
+            }
+
+            return false;
+        }
+
+        size_t endPos = valuePos;
+        while (endPos < json.size() && json[endPos] != L',' && json[endPos] != L'}' && !iswspace(json[endPos]))
+        {
+            ++endPos;
+        }
+
+        rawValue = json.substr(valuePos, endPos - valuePos);
+        return true;
+    }
+
+    bool ExtractJsonString(const std::wstring& json, const std::wstring& key, std::wstring& value)
+    {
+        return ExtractJsonRawValue(json, key, value);
+    }
+
+    bool ExtractJsonLongLong(const std::wstring& json, const std::wstring& key, long long& value)
+    {
+        std::wstring raw;
+        if (!ExtractJsonRawValue(json, key, raw))
+        {
+            return false;
+        }
+
+        try
+        {
+            value = std::stoll(raw);
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    bool ExtractJsonBool(const std::wstring& json, const std::wstring& key, bool& value)
+    {
+        std::wstring raw;
+        if (!ExtractJsonRawValue(json, key, raw))
+        {
+            return false;
+        }
+
+        if (raw == L"true")
+        {
+            value = true;
+            return true;
+        }
+
+        if (raw == L"false")
+        {
+            value = false;
+            return true;
+        }
+
+        return false;
+    }
+
+    std::vector<unsigned char> Base64UrlDecode(const std::wstring& value)
+    {
+        std::string input;
+        input.reserve(value.size());
+
+        for (wchar_t ch : value)
+        {
+            if (ch == L'-')
+            {
+                input.push_back('+');
+            }
+            else if (ch == L'_')
+            {
+                input.push_back('/');
+            }
+            else if (ch <= 0x7F)
+            {
+                input.push_back(static_cast<char>(ch));
+            }
+        }
+
+        while (input.size() % 4 != 0)
+        {
+            input.push_back('=');
+        }
+
+        auto decodeChar = [](char ch) -> int
+            {
+                if (ch >= 'A' && ch <= 'Z') return ch - 'A';
+                if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
+                if (ch >= '0' && ch <= '9') return ch - '0' + 52;
+                if (ch == '+') return 62;
+                if (ch == '/') return 63;
+                return -1;
+            };
+
+        std::vector<unsigned char> output;
+        output.reserve((input.size() / 4) * 3);
+
+        for (size_t index = 0; index + 3 < input.size(); index += 4)
+        {
+            const int c1 = decodeChar(input[index]);
+            const int c2 = decodeChar(input[index + 1]);
+            const int c3 = input[index + 2] == '=' ? -1 : decodeChar(input[index + 2]);
+            const int c4 = input[index + 3] == '=' ? -1 : decodeChar(input[index + 3]);
+
+            if (c1 < 0 || c2 < 0)
+            {
+                return {};
+            }
+
+            output.push_back(static_cast<unsigned char>((c1 << 2) | (c2 >> 4)));
+
+            if (c3 >= 0)
+            {
+                output.push_back(static_cast<unsigned char>(((c2 & 0x0F) << 4) | (c3 >> 2)));
+
+                if (c4 >= 0)
+                {
+                    output.push_back(static_cast<unsigned char>(((c3 & 0x03) << 6) | c4));
+                }
+            }
+        }
+
+        return output;
+    }
+
+    bool ParseJwtExpiry(const std::wstring& token, std::time_t& expiry)
+    {
+        if (token.empty())
+        {
+            return false;
+        }
+
+        size_t firstDot = token.find(L'.');
+        if (firstDot == std::wstring::npos)
+        {
+            return false;
+        }
+
+        size_t secondDot = token.find(L'.', firstDot + 1);
+        if (secondDot == std::wstring::npos)
+        {
+            return false;
+        }
+
+        const std::wstring payloadPart = token.substr(firstDot + 1, secondDot - firstDot - 1);
+        const std::vector<unsigned char> decoded = Base64UrlDecode(payloadPart);
+        if (decoded.empty())
+        {
+            return false;
+        }
+
+        const std::string payloadUtf8(decoded.begin(), decoded.end());
+        const std::wstring payload = Utf8ToWide(payloadUtf8);
+
+        long long expValue = 0;
+        if (!ExtractJsonLongLong(payload, L"exp", expValue))
+        {
+            return false;
+        }
+
+        expiry = static_cast<std::time_t>(expValue);
+        return true;
+    }
+
+    std::time_t CalculateNextTokenRefreshAt(std::time_t accessExpiry)
+    {
+        const std::time_t now = GetCurrentTimeUtc();
+        std::time_t nextTime = accessExpiry - 60;
+        if (nextTime <= now)
+        {
+            nextTime = now + 5;
+        }
+        return nextTime;
+    }
+
+    std::time_t CalculateNextLicenseRefreshAt(long long ttlSeconds)
+    {
+        const std::time_t now = GetCurrentTimeUtc();
+        long long refreshAfter = ttlSeconds - 30;
+        if (refreshAfter < 5)
+        {
+            refreshAfter = 5;
+        }
+        return now + static_cast<std::time_t>(refreshAfter);
+    }
+
+    void ClearLicenseStateLocked()
+    {
+        g_LicenseState = {};
+        g_LicenseState.blocked = true;
+    }
+
+    void ClearAuthStateLocked()
+    {
+        g_AuthState = {};
+        ClearLicenseStateLocked();
+    }
+
+    void SignalAuthWorker()
+    {
+        if (g_AuthWorkerEvent != nullptr)
+        {
+            SetEvent(g_AuthWorkerEvent);
+        }
+    }
+
+    void SignalLicenseWorker()
+    {
+        if (g_LicenseWorkerEvent != nullptr)
+        {
+            SetEvent(g_LicenseWorkerEvent);
+        }
+    }
+
+    void ClearAuthAndLicenseState()
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_StateMutex);
+            ClearAuthStateLocked();
+        }
+        SignalAuthWorker();
+        SignalLicenseWorker();
+    }
+
+    std::wstring GetComputerNameString()
+    {
+        wchar_t buffer[MAX_COMPUTERNAME_LENGTH + 1] = {};
+        DWORD size = ARRAYSIZE(buffer);
+        if (GetComputerNameW(buffer, &size))
+        {
+            return buffer;
+        }
+        return L"WindowsDevice";
+    }
+
+    std::wstring GetPrimaryMacAddress()
+    {
+        ULONG bufferLength = 0;
+        if (GetAdaptersInfo(nullptr, &bufferLength) != ERROR_BUFFER_OVERFLOW || bufferLength == 0)
+        {
+            return L"";
+        }
+
+        std::vector<unsigned char> buffer(bufferLength);
+        PIP_ADAPTER_INFO adapterInfo = reinterpret_cast<PIP_ADAPTER_INFO>(buffer.data());
+        if (GetAdaptersInfo(adapterInfo, &bufferLength) != NO_ERROR)
+        {
+            return L"";
+        }
+
+        for (PIP_ADAPTER_INFO current = adapterInfo; current != nullptr; current = current->Next)
+        {
+            if (current->AddressLength == 0)
+            {
+                continue;
+            }
+
+            wchar_t macBuffer[32] = {};
+            size_t offset = 0;
+            for (UINT index = 0; index < current->AddressLength && offset + 4 < ARRAYSIZE(macBuffer); ++index)
+            {
+                const int written = swprintf_s(macBuffer + offset,
+                    ARRAYSIZE(macBuffer) - offset,
+                    index == 0 ? L"%02X" : L"-%02X",
+                    current->Address[index]);
+                if (written <= 0)
+                {
+                    break;
+                }
+                offset += static_cast<size_t>(written);
+            }
+
+            if (macBuffer[0] != L'\0')
+            {
+                return macBuffer;
+            }
+        }
+
+        return L"";
+    }
+
+    void SaveAuthTokens(const std::wstring& username, const std::wstring& accessToken, const std::wstring& refreshToken)
+    {
+        const std::time_t now = GetCurrentTimeUtc();
+
+        std::time_t accessExpiry = 0;
+        if (!ParseJwtExpiry(accessToken, accessExpiry))
+        {
+            accessExpiry = now + 15 * 60;
+        }
+
+        std::time_t refreshExpiry = 0;
+        if (!ParseJwtExpiry(refreshToken, refreshExpiry))
+        {
+            refreshExpiry = now + 24 * 60 * 60;
+        }
+
+        std::lock_guard<std::mutex> lock(g_StateMutex);
+        g_AuthState.authenticated = true;
+        g_AuthState.username = username;
+        g_AuthState.accessToken = accessToken;
+        g_AuthState.refreshToken = refreshToken;
+        g_AuthState.accessExpiry = accessExpiry;
+        g_AuthState.refreshExpiry = refreshExpiry;
+        g_AuthState.nextRefreshAt = CalculateNextTokenRefreshAt(accessExpiry);
+    }
+
+    bool SaveLicenseTicketFromResponse(const std::wstring& responseBody)
+    {
+        std::wstring endingDate;
+        long long ttlSeconds = 0;
+        bool blocked = false;
+
+        if (!ExtractJsonString(responseBody, L"endingDate", endingDate))
+        {
+            return false;
+        }
+        if (!ExtractJsonLongLong(responseBody, L"ttlSeconds", ttlSeconds))
+        {
+            return false;
+        }
+        if (!ExtractJsonBool(responseBody, L"blocked", blocked))
+        {
+            return false;
+        }
+
+        std::lock_guard<std::mutex> lock(g_StateMutex);
+        g_LicenseState.hasTicket = true;
+        g_LicenseState.blocked = blocked;
+        g_LicenseState.endingDate = endingDate;
+        g_LicenseState.ttlSeconds = ttlSeconds;
+        g_LicenseState.nextRefreshAt = CalculateNextLicenseRefreshAt(ttlSeconds);
+        return true;
+    }
+
+    long RefreshTokensNow(bool clearStateOnFailure)
+    {
+        std::wstring refreshToken;
+        std::wstring username;
+        {
+            std::lock_guard<std::mutex> lock(g_StateMutex);
+            refreshToken = g_AuthState.refreshToken;
+            username = g_AuthState.username;
+        }
+
+        if (refreshToken.empty())
+        {
+            if (clearStateOnFailure)
+            {
+                ClearAuthAndLicenseState();
+            }
+            return kRpcUnauthorized;
+        }
+
+        const std::wstring requestBody = L"{\"refreshToken\":\"" + JsonEscape(refreshToken) + L"\"}";
+        const HttpResponse response = PostJson(L"/api/auth/refresh", requestBody, L"");
+        if (!response.transportOk)
+        {
+            if (clearStateOnFailure)
+            {
+                ClearAuthAndLicenseState();
+            }
+            return response.transportError != ERROR_SUCCESS ? static_cast<long>(response.transportError) : kRpcGenericFailure;
+        }
+
+        if (response.statusCode != kHttpOk)
+        {
+            if (clearStateOnFailure)
+            {
+                ClearAuthAndLicenseState();
+            }
+            return kRpcUnauthorized;
+        }
+
+        std::wstring accessToken;
+        std::wstring newRefreshToken;
+        if (!ExtractJsonString(response.body, L"accessToken", accessToken) ||
+            !ExtractJsonString(response.body, L"refreshToken", newRefreshToken))
+        {
+            if (clearStateOnFailure)
+            {
+                ClearAuthAndLicenseState();
+            }
+            return kRpcInvalidData;
+        }
+
+        SaveAuthTokens(username, accessToken, newRefreshToken);
+        SignalAuthWorker();
+        return kRpcSuccess;
+    }
+
+    long AuthorizedPostJson(const std::wstring& path, const std::wstring& requestBody, HttpResponse& response)
+    {
+        std::wstring accessToken;
+        {
+            std::lock_guard<std::mutex> lock(g_StateMutex);
+            accessToken = g_AuthState.accessToken;
+        }
+
+        if (accessToken.empty())
+        {
+            return kRpcUnauthorized;
+        }
+
+        response = PostJson(path, requestBody, accessToken);
+        if (!response.transportOk)
+        {
+            return response.transportError != ERROR_SUCCESS ? static_cast<long>(response.transportError) : kRpcGenericFailure;
+        }
+
+        if (response.statusCode == kHttpUnauthorized)
+        {
+            const long refreshStatus = RefreshTokensNow(true);
+            if (refreshStatus != kRpcSuccess)
+            {
+                return refreshStatus;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(g_StateMutex);
+                accessToken = g_AuthState.accessToken;
+            }
+
+            response = PostJson(path, requestBody, accessToken);
+            if (!response.transportOk)
+            {
+                return response.transportError != ERROR_SUCCESS ? static_cast<long>(response.transportError) : kRpcGenericFailure;
+            }
+        }
+
+        return kRpcSuccess;
+    }
+
+    long CheckLicenseNow()
+    {
+        const std::wstring productId = GetProductId();
+        const std::wstring deviceMac = GetPrimaryMacAddress();
+        if (productId.empty() || deviceMac.empty())
+        {
+            return kRpcInvalidParameter;
+        }
+
+        const std::wstring requestBody =
+            L"{\"deviceMac\":\"" + JsonEscape(deviceMac) +
+            L"\",\"productId\":\"" + JsonEscape(productId) + L"\"}";
+
+        HttpResponse response;
+        const long authStatus = AuthorizedPostJson(L"/api/licenses/check", requestBody, response);
+        if (authStatus != kRpcSuccess)
+        {
+            return authStatus;
+        }
+
+        if (response.statusCode == kHttpNotFound)
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_StateMutex);
+                ClearLicenseStateLocked();
+            }
+            SignalLicenseWorker();
+            return kRpcNotFound;
+        }
+
+        if (response.statusCode == kHttpForbidden || response.statusCode == kHttpUnauthorized)
+        {
+            ClearAuthAndLicenseState();
+            return kRpcUnauthorized;
+        }
+
+        if (response.statusCode != kHttpOk)
+        {
+            return kRpcGenericFailure;
+        }
+
+        if (!SaveLicenseTicketFromResponse(response.body))
+        {
+            return kRpcInvalidData;
+        }
+
+        SignalLicenseWorker();
+        return kRpcSuccess;
+    }
+
+    long ActivateProductNow(const std::wstring& activationCode, std::wstring& errorMessage)
+    {
+        errorMessage.clear();
+
+        const std::wstring deviceMac = GetPrimaryMacAddress();
+        const std::wstring deviceName = GetComputerNameString();
+        if (activationCode.empty() || deviceMac.empty())
+        {
+            errorMessage = L"Activation request validation failed.";
+            return kRpcInvalidParameter;
+        }
+
+        const std::wstring requestBody =
+            L"{\"activationKey\":\"" + JsonEscape(activationCode) +
+            L"\",\"deviceMac\":\"" + JsonEscape(deviceMac) +
+            L"\",\"deviceName\":\"" + JsonEscape(deviceName) + L"\"}";
+
+        HttpResponse response;
+        const long authStatus = AuthorizedPostJson(L"/api/licenses/activate", requestBody, response);
+        if (authStatus != kRpcSuccess)
+        {
+            if (!response.transportOk && response.transportError != ERROR_SUCCESS)
+            {
+                errorMessage = BuildTransportErrorMessage(L"activate", response.transportError);
+            }
+            return authStatus;
+        }
+
+        if (response.statusCode == kHttpNotFound || response.statusCode == kHttpConflict)
+        {
+            errorMessage = response.body.empty() ? L"Activation failed." : response.body;
+            return kRpcNotFound;
+        }
+
+        if (response.statusCode == kHttpForbidden || response.statusCode == kHttpUnauthorized)
+        {
+            ClearAuthAndLicenseState();
+            errorMessage = response.body.empty() ? L"Unauthorized." : response.body;
+            return kRpcUnauthorized;
+        }
+
+        if (response.statusCode != kHttpOk)
+        {
+            errorMessage = response.body.empty() ? (L"HTTP status: " + std::to_wstring(response.statusCode)) : response.body;
+            return kRpcGenericFailure;
+        }
+
+        if (SaveLicenseTicketFromResponse(response.body))
+        {
+            SignalLicenseWorker();
+            return kRpcSuccess;
+        }
+
+        return CheckLicenseNow();
+    }
+
+    long LoginUserNow(const std::wstring& username, const std::wstring& password, std::wstring& errorMessage)
+    {
+        errorMessage.clear();
+
+        if (username.empty() || password.empty())
+        {
+            errorMessage = L"Username or password is empty.";
+            return kRpcInvalidParameter;
+        }
+
+        const std::wstring deviceId = L"pc";
+        const std::wstring requestBody =
+            L"{\"username\":\"" + JsonEscape(username) +
+            L"\",\"password\":\"" + JsonEscape(password) +
+            L"\",\"deviceId\":\"" + JsonEscape(deviceId) + L"\"}";
+
+        const HttpResponse response = PostJson(L"/api/auth/login", requestBody, L"");
+        if (!response.transportOk)
+        {
+            errorMessage = BuildTransportErrorMessage(L"login", response.transportError);
+            return response.transportError != ERROR_SUCCESS ? static_cast<long>(response.transportError) : kRpcGenericFailure;
+        }
+
+        if (response.statusCode != kHttpOk)
+        {
+            errorMessage = response.body.empty() ? (L"HTTP status: " + std::to_wstring(response.statusCode)) : response.body;
+            return kRpcLogonFailure;
+        }
+
+        std::wstring accessToken;
+        std::wstring refreshToken;
+        if (!ExtractJsonString(response.body, L"accessToken", accessToken) ||
+            !ExtractJsonString(response.body, L"refreshToken", refreshToken))
+        {
+            errorMessage = response.body.empty() ? L"Login response does not contain tokens." : response.body;
+            return kRpcInvalidData;
+        }
+
+        SaveAuthTokens(username, accessToken, refreshToken);
+
+        {
+            std::lock_guard<std::mutex> lock(g_StateMutex);
+            ClearLicenseStateLocked();
+        }
+
+        SignalAuthWorker();
+        SignalLicenseWorker();
+        return kRpcSuccess;
+    }
+
+    long LogoutUserNow()
+    {
+        ClearAuthAndLicenseState();
+        return kRpcSuccess;
+    }
+
+    DWORD WINAPI AuthWorkerProc(LPVOID)
+    {
+        HANDLE waitHandles[2] = { g_StopEvent, g_AuthWorkerEvent };
+
+        while (true)
+        {
+            std::time_t nextRefreshAt = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_StateMutex);
+                if (g_AuthState.authenticated)
+                {
+                    nextRefreshAt = g_AuthState.nextRefreshAt;
+                }
+            }
+
+            DWORD waitMs = INFINITE;
+            if (nextRefreshAt != 0)
+            {
+                const std::time_t now = GetCurrentTimeUtc();
+                const long long secondsToWait = nextRefreshAt <= now ? 0LL : static_cast<long long>(nextRefreshAt - now);
+                const long long waitMs64 = secondsToWait * 1000LL;
+                waitMs = waitMs64 > 0x7fffffffLL ? 0x7fffffffUL : static_cast<DWORD>(waitMs64);
+            }
+
+            const DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, waitMs);
+            if (waitResult == WAIT_OBJECT_0)
+            {
+                return 0;
+            }
+
+            if (waitResult == WAIT_OBJECT_0 + 1)
+            {
+                ResetEvent(g_AuthWorkerEvent);
+                continue;
+            }
+
+            if (waitResult == WAIT_TIMEOUT)
+            {
+                RefreshTokensNow(true);
+            }
+        }
+    }
+
+    DWORD WINAPI LicenseWorkerProc(LPVOID)
+    {
+        HANDLE waitHandles[2] = { g_StopEvent, g_LicenseWorkerEvent };
+
+        while (true)
+        {
+            std::time_t nextRefreshAt = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_StateMutex);
+                if (g_LicenseState.hasTicket)
+                {
+                    nextRefreshAt = g_LicenseState.nextRefreshAt;
+                }
+            }
+
+            DWORD waitMs = INFINITE;
+            if (nextRefreshAt != 0)
+            {
+                const std::time_t now = GetCurrentTimeUtc();
+                const long long secondsToWait = nextRefreshAt <= now ? 0LL : static_cast<long long>(nextRefreshAt - now);
+                const long long waitMs64 = secondsToWait * 1000LL;
+                waitMs = waitMs64 > 0x7fffffffLL ? 0x7fffffffUL : static_cast<DWORD>(waitMs64);
+            }
+
+            const DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, waitMs);
+            if (waitResult == WAIT_OBJECT_0)
+            {
+                return 0;
+            }
+
+            if (waitResult == WAIT_OBJECT_0 + 1)
+            {
+                ResetEvent(g_LicenseWorkerEvent);
+                continue;
+            }
+
+            if (waitResult == WAIT_TIMEOUT)
+            {
+                CheckLicenseNow();
+            }
+        }
+    }
+
     RPC_STATUS StartRpcServer()
     {
         RPC_STATUS status = RpcServerUseProtseqEpW(
@@ -358,6 +1567,8 @@ namespace
             SetEvent(g_StopEvent);
         }
 
+        SignalAuthWorker();
+        SignalLicenseWorker();
         RpcMgmtStopServerListening(nullptr);
         return 0;
     }
@@ -420,7 +1631,121 @@ DWORD WINAPI ServiceHandler(DWORD control, DWORD eventType, LPVOID eventData, LP
     return NO_ERROR;
 }
 
-void RpcStopService(handle_t bindingHandle)
+extern "C" long RpcGetCurrentUser(handle_t bindingHandle, long* isAuthenticated, long userNameBufferLength, wchar_t* userNameBuffer)
+{
+    UNREFERENCED_PARAMETER(bindingHandle);
+
+    if (isAuthenticated == nullptr || userNameBuffer == nullptr || userNameBufferLength <= 0)
+    {
+        return kRpcInvalidParameter;
+    }
+
+    std::lock_guard<std::mutex> lock(g_StateMutex);
+    *isAuthenticated = g_AuthState.authenticated ? 1L : 0L;
+    SetOutputString(userNameBuffer, userNameBufferLength, g_AuthState.authenticated ? g_AuthState.username : std::wstring());
+    return kRpcSuccess;
+}
+
+extern "C" long RpcLogin(handle_t bindingHandle,
+    wchar_t* username,
+    wchar_t* password,
+    long errorMessageBufferLength,
+    wchar_t* errorMessageBuffer)
+{
+    UNREFERENCED_PARAMETER(bindingHandle);
+
+    SetOutputString(errorMessageBuffer, errorMessageBufferLength, L"");
+
+    const std::wstring userValue = username == nullptr ? L"" : TrimCopy(username);
+    const std::wstring passwordValue = password == nullptr ? L"" : std::wstring(password);
+    std::wstring errorMessage;
+
+    const long status = LoginUserNow(userValue, passwordValue, errorMessage);
+    SetOutputString(errorMessageBuffer, errorMessageBufferLength, errorMessage);
+    return status;
+}
+
+extern "C" long RpcLogout(handle_t bindingHandle)
+{
+    UNREFERENCED_PARAMETER(bindingHandle);
+    return LogoutUserNow();
+}
+
+extern "C" long RpcGetLicenseInfo(handle_t bindingHandle,
+    long* hasLicense,
+    long* isBlocked,
+    long expirationDateBufferLength,
+    wchar_t* expirationDateBuffer)
+{
+    UNREFERENCED_PARAMETER(bindingHandle);
+
+    if (hasLicense == nullptr || isBlocked == nullptr || expirationDateBuffer == nullptr || expirationDateBufferLength <= 0)
+    {
+        return kRpcInvalidParameter;
+    }
+
+    bool authenticated = false;
+    bool hasTicket = false;
+    bool blocked = true;
+    std::wstring endingDate;
+
+    {
+        std::lock_guard<std::mutex> lock(g_StateMutex);
+        authenticated = g_AuthState.authenticated;
+        hasTicket = g_LicenseState.hasTicket;
+        blocked = g_LicenseState.blocked;
+        endingDate = g_LicenseState.endingDate;
+    }
+
+    if (!authenticated)
+    {
+        *hasLicense = 0;
+        *isBlocked = 1;
+        SetOutputString(expirationDateBuffer, expirationDateBufferLength, L"");
+        return kRpcUnauthorized;
+    }
+
+    if (!hasTicket)
+    {
+        const long status = CheckLicenseNow();
+        if (status != kRpcSuccess)
+        {
+            *hasLicense = 0;
+            *isBlocked = 1;
+            SetOutputString(expirationDateBuffer, expirationDateBufferLength, L"");
+            return status;
+        }
+
+        std::lock_guard<std::mutex> lock(g_StateMutex);
+        hasTicket = g_LicenseState.hasTicket;
+        blocked = g_LicenseState.blocked;
+        endingDate = g_LicenseState.endingDate;
+    }
+
+    *hasLicense = hasTicket ? 1L : 0L;
+    *isBlocked = blocked ? 1L : 0L;
+    SetOutputString(expirationDateBuffer, expirationDateBufferLength, endingDate);
+    return hasTicket ? kRpcSuccess : kRpcNotFound;
+}
+
+extern "C" long RpcActivateProduct(handle_t bindingHandle,
+    wchar_t* activationCode,
+    long errorMessageBufferLength,
+    wchar_t* errorMessageBuffer)
+{
+    UNREFERENCED_PARAMETER(bindingHandle);
+
+    SetOutputString(errorMessageBuffer, errorMessageBufferLength, L"");
+
+    const std::wstring codeValue = activationCode == nullptr ? L"" : TrimCopy(activationCode);
+    std::wstring errorMessage;
+
+    const long status = ActivateProductNow(codeValue, errorMessage);
+    SetOutputString(errorMessageBuffer, errorMessageBufferLength, errorMessage);
+    return status;
+}
+
+extern "C" void RpcStopService(handle_t bindingHandle)
 {
     UNREFERENCED_PARAMETER(bindingHandle);
     QueueServiceStop();
@@ -444,8 +1769,60 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
     SetServiceStatusState(SERVICE_START_PENDING, NO_ERROR, 30000);
 
     g_StopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (g_StopEvent == nullptr)
+    g_AuthWorkerEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_LicenseWorkerEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+
+    if (g_StopEvent == nullptr || g_AuthWorkerEvent == nullptr || g_LicenseWorkerEvent == nullptr)
     {
+        if (g_LicenseWorkerEvent != nullptr)
+        {
+            CloseHandle(g_LicenseWorkerEvent);
+            g_LicenseWorkerEvent = nullptr;
+        }
+        if (g_AuthWorkerEvent != nullptr)
+        {
+            CloseHandle(g_AuthWorkerEvent);
+            g_AuthWorkerEvent = nullptr;
+        }
+        if (g_StopEvent != nullptr)
+        {
+            CloseHandle(g_StopEvent);
+            g_StopEvent = nullptr;
+        }
+
+        SetServiceStatusState(SERVICE_STOPPED, GetLastError(), 0);
+        return;
+    }
+
+    g_AuthWorkerThread = CreateThread(nullptr, 0, AuthWorkerProc, nullptr, 0, nullptr);
+    g_LicenseWorkerThread = CreateThread(nullptr, 0, LicenseWorkerProc, nullptr, 0, nullptr);
+
+    if (g_AuthWorkerThread == nullptr || g_LicenseWorkerThread == nullptr)
+    {
+        if (g_StopEvent != nullptr)
+        {
+            SetEvent(g_StopEvent);
+        }
+
+        if (g_AuthWorkerThread != nullptr)
+        {
+            CloseHandle(g_AuthWorkerThread);
+            g_AuthWorkerThread = nullptr;
+        }
+        if (g_LicenseWorkerThread != nullptr)
+        {
+            CloseHandle(g_LicenseWorkerThread);
+            g_LicenseWorkerThread = nullptr;
+        }
+
+        CloseHandle(g_LicenseWorkerEvent);
+        CloseHandle(g_AuthWorkerEvent);
+        CloseHandle(g_StopEvent);
+
+        g_LicenseWorkerEvent = nullptr;
+        g_AuthWorkerEvent = nullptr;
+        g_StopEvent = nullptr;
+
         SetServiceStatusState(SERVICE_STOPPED, GetLastError(), 0);
         return;
     }
@@ -453,7 +1830,20 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
     const RPC_STATUS rpcStatus = StartRpcServer();
     if (rpcStatus != RPC_S_OK && rpcStatus != RPC_S_ALREADY_LISTENING)
     {
+        SetEvent(g_StopEvent);
+        SignalAuthWorker();
+        SignalLicenseWorker();
+        WaitForSingleObject(g_AuthWorkerThread, 5000);
+        WaitForSingleObject(g_LicenseWorkerThread, 5000);
+        CloseHandle(g_AuthWorkerThread);
+        CloseHandle(g_LicenseWorkerThread);
+        g_AuthWorkerThread = nullptr;
+        g_LicenseWorkerThread = nullptr;
+        CloseHandle(g_LicenseWorkerEvent);
+        CloseHandle(g_AuthWorkerEvent);
         CloseHandle(g_StopEvent);
+        g_LicenseWorkerEvent = nullptr;
+        g_AuthWorkerEvent = nullptr;
         g_StopEvent = nullptr;
         SetServiceStatusState(SERVICE_STOPPED, rpcStatus, 0);
         return;
@@ -468,8 +1858,40 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
     TerminateAllLaunchedApplications();
     StopRpcServer();
 
-    CloseHandle(g_StopEvent);
-    g_StopEvent = nullptr;
+    SignalAuthWorker();
+    SignalLicenseWorker();
+
+    if (g_AuthWorkerThread != nullptr)
+    {
+        WaitForSingleObject(g_AuthWorkerThread, 5000);
+        CloseHandle(g_AuthWorkerThread);
+        g_AuthWorkerThread = nullptr;
+    }
+
+    if (g_LicenseWorkerThread != nullptr)
+    {
+        WaitForSingleObject(g_LicenseWorkerThread, 5000);
+        CloseHandle(g_LicenseWorkerThread);
+        g_LicenseWorkerThread = nullptr;
+    }
+
+    if (g_LicenseWorkerEvent != nullptr)
+    {
+        CloseHandle(g_LicenseWorkerEvent);
+        g_LicenseWorkerEvent = nullptr;
+    }
+
+    if (g_AuthWorkerEvent != nullptr)
+    {
+        CloseHandle(g_AuthWorkerEvent);
+        g_AuthWorkerEvent = nullptr;
+    }
+
+    if (g_StopEvent != nullptr)
+    {
+        CloseHandle(g_StopEvent);
+        g_StopEvent = nullptr;
+    }
 
     SetServiceStatusState(SERVICE_STOPPED, NO_ERROR, 0);
 }

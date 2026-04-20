@@ -59,6 +59,35 @@ extern "C"{
 /* interface ServiceControlRpc */
 /* [unique][version][uuid] */ 
 
+long RpcGetCurrentUser( 
+    /* [in] */ handle_t bindingHandle,
+    /* [out] */ long *isAuthenticated,
+    /* [in] */ long userNameBufferLength,
+    /* [size_is][string][out] */ wchar_t *userNameBuffer);
+
+long RpcLogin( 
+    /* [in] */ handle_t bindingHandle,
+    /* [string][in] */ wchar_t *username,
+    /* [string][in] */ wchar_t *password,
+    /* [in] */ long errorMessageBufferLength,
+    /* [size_is][string][out] */ wchar_t *errorMessageBuffer);
+
+long RpcLogout( 
+    /* [in] */ handle_t bindingHandle);
+
+long RpcGetLicenseInfo( 
+    /* [in] */ handle_t bindingHandle,
+    /* [out] */ long *hasLicense,
+    /* [out] */ long *isBlocked,
+    /* [in] */ long expirationDateBufferLength,
+    /* [size_is][string][out] */ wchar_t *expirationDateBuffer);
+
+long RpcActivateProduct( 
+    /* [in] */ handle_t bindingHandle,
+    /* [string][in] */ wchar_t *activationCode,
+    /* [in] */ long errorMessageBufferLength,
+    /* [size_is][string][out] */ wchar_t *errorMessageBuffer);
+
 void RpcStopService( 
     /* [in] */ handle_t bindingHandle);
 
