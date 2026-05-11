@@ -157,10 +157,12 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="AvEngine.cpp" />
     <ClCompile Include="ServiceControlRpc_s.c" />
     <ClCompile Include="ZIoVPO_service.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="AvEngine.h" />
     <ClInclude Include="ZIoVPO_service.h" />
   </ItemGroup>
   <ItemGroup>

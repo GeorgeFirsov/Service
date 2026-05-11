@@ -6,6 +6,7 @@
 
 #include "ZIoVPO_service.h"
 #include "ServiceControlRpc_h.h"
+#include "AvEngine.h"
 
 #include <windows.h>
 #include <wtsapi32.h>
@@ -18,8 +19,11 @@
 #include <cctype>
 #include <chrono>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -101,6 +105,24 @@ namespace
         std::wstring body;
     };
 
+    struct ScheduledScanState
+    {
+        bool enabled = false;
+        std::wstring path;
+        DWORD intervalMinutes = 0;
+        std::time_t nextRunAt = 0;
+        std::wstring lastResult;
+    };
+
+    struct MonitorState
+    {
+        bool enabled = false;
+        std::wstring directory;
+        bool snapshotInitialized = false;
+        std::map<std::wstring, long long> snapshot;
+        std::wstring lastResult;
+    };
+
     std::mutex g_TrackedProcessesMutex;
     std::vector<TrackedProcess> g_TrackedProcesses;
 
@@ -108,12 +130,30 @@ namespace
     AuthState g_AuthState;
     LicenseState g_LicenseState;
 
+    std::mutex g_AvDatabaseMutex;
+    AvEngine::AvDatabase g_AvDatabase;
+
+    std::mutex g_ScheduledScanMutex;
+    ScheduledScanState g_ScheduledScanState;
+
+    std::mutex g_MonitorMutex;
+    MonitorState g_MonitorState;
+
     HANDLE g_AuthWorkerEvent = nullptr;
     HANDLE g_LicenseWorkerEvent = nullptr;
+    HANDLE g_ScheduledScanWorkerEvent = nullptr;
+    HANDLE g_MonitorWorkerEvent = nullptr;
     HANDLE g_AuthWorkerThread = nullptr;
     HANDLE g_LicenseWorkerThread = nullptr;
+    HANDLE g_ScheduledScanWorkerThread = nullptr;
+    HANDLE g_MonitorWorkerThread = nullptr;
 
     volatile LONG g_StopRequested = 0;
+
+    void ClearAvDatabase();
+    long LoadAvDatabaseNow();
+    long CopyDatabaseForScanning(AvEngine::AvDatabase& database);
+    std::wstring RunScanForPath(const std::wstring& path);
 
     std::time_t GetCurrentTimeUtc()
     {
@@ -766,6 +806,191 @@ namespace
         return response;
     }
 
+    HttpResponse GetJson(const std::wstring& path, const std::wstring& bearerToken)
+    {
+        HttpResponse response;
+        UrlParts urlParts;
+        if (!ParseBaseUrl(GetServerBaseUrl(), urlParts))
+        {
+            response.transportError = ERROR_INVALID_PARAMETER;
+            return response;
+        }
+
+        HINTERNET sessionHandle = WinHttpOpen(L"ZIoVPOService/1.0",
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS,
+            0);
+        if (sessionHandle == nullptr)
+        {
+            response.transportError = GetLastError();
+            return response;
+        }
+
+        DWORD secureProtocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(sessionHandle, WINHTTP_OPTION_SECURE_PROTOCOLS, &secureProtocols, sizeof(secureProtocols));
+
+        HINTERNET connectHandle = WinHttpConnect(sessionHandle, urlParts.host.c_str(), urlParts.port, 0);
+        if (connectHandle == nullptr)
+        {
+            response.transportError = GetLastError();
+            WinHttpCloseHandle(sessionHandle);
+            return response;
+        }
+
+        std::wstring fullPath = urlParts.basePath;
+        if (!path.empty())
+        {
+            if (fullPath.empty())
+            {
+                fullPath = path;
+            }
+            else
+            {
+                const bool baseEndsWithSlash = fullPath.back() == L'/';
+                const bool pathStartsWithSlash = path.front() == L'/';
+
+                if (baseEndsWithSlash && pathStartsWithSlash)
+                {
+                    fullPath.pop_back();
+                    fullPath += path;
+                }
+                else if (!baseEndsWithSlash && !pathStartsWithSlash)
+                {
+                    fullPath += L'/';
+                    fullPath += path;
+                }
+                else
+                {
+                    fullPath += path;
+                }
+            }
+        }
+
+        if (fullPath.empty())
+        {
+            fullPath = L"/";
+        }
+
+        const DWORD requestFlags = urlParts.secure ? WINHTTP_FLAG_SECURE : 0;
+        HINTERNET requestHandle = WinHttpOpenRequest(connectHandle,
+            L"GET",
+            fullPath.c_str(),
+            nullptr,
+            WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES,
+            requestFlags);
+        if (requestHandle == nullptr)
+        {
+            response.transportError = GetLastError();
+            WinHttpCloseHandle(connectHandle);
+            WinHttpCloseHandle(sessionHandle);
+            return response;
+        }
+
+        WinHttpSetTimeouts(requestHandle, 5000, 5000, 10000, 10000);
+
+        if (urlParts.secure)
+        {
+            DWORD securityFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
+                SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+                SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+            WinHttpSetOption(requestHandle, WINHTTP_OPTION_SECURITY_FLAGS, &securityFlags, sizeof(securityFlags));
+        }
+
+        std::wstring headers = L"Accept: application/json\r\n";
+        if (!bearerToken.empty())
+        {
+            headers += L"Authorization: Bearer " + bearerToken + L"\r\n";
+        }
+
+        if (!WinHttpSendRequest(requestHandle,
+            headers.c_str(),
+            static_cast<DWORD>(headers.length()),
+            WINHTTP_NO_REQUEST_DATA,
+            0,
+            0,
+            0))
+        {
+            response.transportError = GetLastError();
+            WinHttpCloseHandle(requestHandle);
+            WinHttpCloseHandle(connectHandle);
+            WinHttpCloseHandle(sessionHandle);
+            return response;
+        }
+
+        if (!WinHttpReceiveResponse(requestHandle, nullptr))
+        {
+            response.transportError = GetLastError();
+            WinHttpCloseHandle(requestHandle);
+            WinHttpCloseHandle(connectHandle);
+            WinHttpCloseHandle(sessionHandle);
+            return response;
+        }
+
+        DWORD statusCode = 0;
+        DWORD size = sizeof(statusCode);
+        if (!WinHttpQueryHeaders(requestHandle,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &statusCode,
+            &size,
+            WINHTTP_NO_HEADER_INDEX))
+        {
+            response.transportError = GetLastError();
+            WinHttpCloseHandle(requestHandle);
+            WinHttpCloseHandle(connectHandle);
+            WinHttpCloseHandle(sessionHandle);
+            return response;
+        }
+
+        response.statusCode = statusCode;
+        response.transportOk = true;
+        response.transportError = ERROR_SUCCESS;
+
+        std::string responseBytes;
+        while (true)
+        {
+            DWORD available = 0;
+            if (!WinHttpQueryDataAvailable(requestHandle, &available))
+            {
+                response.transportError = GetLastError();
+                response.transportOk = false;
+                break;
+            }
+
+            if (available == 0)
+            {
+                break;
+            }
+
+            std::string chunk(available, '\0');
+            DWORD downloaded = 0;
+            if (!WinHttpReadData(requestHandle, chunk.data(), available, &downloaded))
+            {
+                response.transportError = GetLastError();
+                response.transportOk = false;
+                break;
+            }
+
+            if (downloaded == 0)
+            {
+                break;
+            }
+
+            chunk.resize(downloaded);
+            responseBytes += chunk;
+        }
+
+        response.body = Utf8ToWide(responseBytes);
+
+        WinHttpCloseHandle(requestHandle);
+        WinHttpCloseHandle(connectHandle);
+        WinHttpCloseHandle(sessionHandle);
+        return response;
+    }
+
     bool ExtractJsonRawValue(const std::wstring& json, const std::wstring& key, std::wstring& rawValue)
     {
         const std::wstring quotedKey = L"\"" + key + L"\"";
@@ -1049,14 +1274,33 @@ namespace
         }
     }
 
+    void SignalScheduledScanWorker()
+    {
+        if (g_ScheduledScanWorkerEvent != nullptr)
+        {
+            SetEvent(g_ScheduledScanWorkerEvent);
+        }
+    }
+
+    void SignalMonitorWorker()
+    {
+        if (g_MonitorWorkerEvent != nullptr)
+        {
+            SetEvent(g_MonitorWorkerEvent);
+        }
+    }
+
     void ClearAuthAndLicenseState()
     {
         {
             std::lock_guard<std::mutex> lock(g_StateMutex);
             ClearAuthStateLocked();
         }
+        ClearAvDatabase();
         SignalAuthWorker();
         SignalLicenseWorker();
+        SignalScheduledScanWorker();
+        SignalMonitorWorker();
     }
 
     std::wstring GetComputerNameString()
@@ -1268,6 +1512,134 @@ namespace
         return kRpcSuccess;
     }
 
+    void ClearAvDatabase()
+    {
+        std::lock_guard<std::mutex> lock(g_AvDatabaseMutex);
+        g_AvDatabase = {};
+    }
+
+    long AuthorizedGetJson(const std::wstring& path, HttpResponse& response)
+    {
+        std::wstring accessToken;
+        {
+            std::lock_guard<std::mutex> lock(g_StateMutex);
+            accessToken = g_AuthState.accessToken;
+        }
+
+        if (accessToken.empty())
+        {
+            return kRpcUnauthorized;
+        }
+
+        response = GetJson(path, accessToken);
+        if (!response.transportOk)
+        {
+            return response.transportError != ERROR_SUCCESS ? static_cast<long>(response.transportError) : kRpcGenericFailure;
+        }
+
+        if (response.statusCode == kHttpUnauthorized)
+        {
+            const long refreshStatus = RefreshTokensNow(true);
+            if (refreshStatus != kRpcSuccess)
+            {
+                return refreshStatus;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(g_StateMutex);
+                accessToken = g_AuthState.accessToken;
+            }
+
+            response = GetJson(path, accessToken);
+            if (!response.transportOk)
+            {
+                return response.transportError != ERROR_SUCCESS ? static_cast<long>(response.transportError) : kRpcGenericFailure;
+            }
+        }
+
+        return kRpcSuccess;
+    }
+
+    long LoadAvDatabaseNow()
+    {
+        HttpResponse response;
+        const long authStatus = AuthorizedGetJson(L"/api/signatures", response);
+        if (authStatus != kRpcSuccess)
+        {
+            ClearAvDatabase();
+            return authStatus;
+        }
+
+        if (response.statusCode == kHttpForbidden || response.statusCode == kHttpUnauthorized)
+        {
+            ClearAvDatabase();
+            return kRpcUnauthorized;
+        }
+
+        if (response.statusCode != kHttpOk)
+        {
+            ClearAvDatabase();
+            return kRpcGenericFailure;
+        }
+
+        AvEngine::AvDatabase database;
+        std::wstring parseError;
+        if (!AvEngine::BuildDatabaseFromJson(response.body, database, parseError))
+        {
+            ClearAvDatabase();
+            return kRpcInvalidData;
+        }
+
+        std::lock_guard<std::mutex> lock(g_AvDatabaseMutex);
+        g_AvDatabase = database;
+        return kRpcSuccess;
+    }
+
+    bool IsLicenseUnlocked()
+    {
+        std::lock_guard<std::mutex> lock(g_StateMutex);
+        return g_AuthState.authenticated && g_LicenseState.hasTicket && !g_LicenseState.blocked;
+    }
+
+    long CopyDatabaseForScanning(AvEngine::AvDatabase& database)
+    {
+        if (!IsLicenseUnlocked())
+        {
+            return kRpcUnauthorized;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(g_AvDatabaseMutex);
+            database = g_AvDatabase;
+        }
+
+        if (!database.loaded)
+        {
+            const long loadStatus = LoadAvDatabaseNow();
+            if (loadStatus != kRpcSuccess)
+            {
+                return loadStatus;
+            }
+
+            std::lock_guard<std::mutex> lock(g_AvDatabaseMutex);
+            database = g_AvDatabase;
+        }
+
+        return database.loaded ? kRpcSuccess : kRpcInvalidData;
+    }
+
+    std::wstring RunScanForPath(const std::wstring& path)
+    {
+        AvEngine::AvDatabase database;
+        const long status = CopyDatabaseForScanning(database);
+        if (status != kRpcSuccess)
+        {
+            return L"Scan is not available. Error code: " + std::to_wstring(status) + L"\r\n";
+        }
+
+        return AvEngine::ScanPath(database, path);
+    }
+
     long CheckLicenseNow()
     {
         const std::wstring productId = GetProductId();
@@ -1294,6 +1666,7 @@ namespace
                 std::lock_guard<std::mutex> lock(g_StateMutex);
                 ClearLicenseStateLocked();
             }
+            ClearAvDatabase();
             SignalLicenseWorker();
             return kRpcNotFound;
         }
@@ -1312,6 +1685,15 @@ namespace
         if (!SaveLicenseTicketFromResponse(response.body))
         {
             return kRpcInvalidData;
+        }
+
+        if (IsLicenseUnlocked())
+        {
+            LoadAvDatabaseNow();
+        }
+        else
+        {
+            ClearAvDatabase();
         }
 
         SignalLicenseWorker();
@@ -1367,6 +1749,14 @@ namespace
 
         if (SaveLicenseTicketFromResponse(response.body))
         {
+            if (IsLicenseUnlocked())
+            {
+                LoadAvDatabaseNow();
+            }
+            else
+            {
+                ClearAvDatabase();
+            }
             SignalLicenseWorker();
             return kRpcSuccess;
         }
@@ -1418,6 +1808,7 @@ namespace
             std::lock_guard<std::mutex> lock(g_StateMutex);
             ClearLicenseStateLocked();
         }
+        ClearAvDatabase();
 
         SignalAuthWorker();
         SignalLicenseWorker();
@@ -1428,6 +1819,183 @@ namespace
     {
         ClearAuthAndLicenseState();
         return kRpcSuccess;
+    }
+
+    long long GetFileWriteStamp(const std::filesystem::path& path)
+    {
+        std::error_code errorCode;
+        const auto stamp = std::filesystem::last_write_time(path, errorCode);
+        if (errorCode)
+        {
+            return 0;
+        }
+        return stamp.time_since_epoch().count();
+    }
+
+    void BuildDirectorySnapshot(const std::wstring& directory, std::map<std::wstring, long long>& snapshot)
+    {
+        snapshot.clear();
+        std::error_code errorCode;
+        if (!std::filesystem::exists(directory, errorCode) || !std::filesystem::is_directory(directory, errorCode))
+        {
+            return;
+        }
+
+        const auto options = std::filesystem::directory_options::skip_permission_denied;
+        for (std::filesystem::recursive_directory_iterator it(directory, options, errorCode), end; it != end; it.increment(errorCode))
+        {
+            if (errorCode)
+            {
+                errorCode.clear();
+                continue;
+            }
+
+            if (!it->is_regular_file(errorCode))
+            {
+                errorCode.clear();
+                continue;
+            }
+
+            snapshot[it->path().wstring()] = GetFileWriteStamp(it->path());
+        }
+    }
+
+    std::vector<std::wstring> FindNewOrChangedFiles(const std::wstring& directory, std::map<std::wstring, long long>& snapshot)
+    {
+        std::vector<std::wstring> changedFiles;
+        std::map<std::wstring, long long> current;
+        BuildDirectorySnapshot(directory, current);
+
+        for (const auto& item : current)
+        {
+            auto old = snapshot.find(item.first);
+            if (old == snapshot.end() || old->second != item.second)
+            {
+                changedFiles.push_back(item.first);
+            }
+        }
+
+        snapshot = std::move(current);
+        return changedFiles;
+    }
+
+    DWORD WINAPI ScheduledScanWorkerProc(LPVOID)
+    {
+        HANDLE waitHandles[2] = { g_StopEvent, g_ScheduledScanWorkerEvent };
+
+        while (InterlockedCompareExchange(&g_StopRequested, 0, 0) == 0)
+        {
+            DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, 1000);
+            if (waitResult == WAIT_OBJECT_0)
+            {
+                break;
+            }
+
+            if (waitResult == WAIT_OBJECT_0 + 1 && g_ScheduledScanWorkerEvent != nullptr)
+            {
+                ResetEvent(g_ScheduledScanWorkerEvent);
+            }
+
+            bool shouldRun = false;
+            std::wstring path;
+            {
+                std::lock_guard<std::mutex> lock(g_ScheduledScanMutex);
+                const std::time_t now = GetCurrentTimeUtc();
+                shouldRun = g_ScheduledScanState.enabled &&
+                    !g_ScheduledScanState.path.empty() &&
+                    g_ScheduledScanState.intervalMinutes > 0 &&
+                    g_ScheduledScanState.nextRunAt != 0 &&
+                    now >= g_ScheduledScanState.nextRunAt;
+                if (shouldRun)
+                {
+                    path = g_ScheduledScanState.path;
+                    g_ScheduledScanState.nextRunAt = now + static_cast<std::time_t>(g_ScheduledScanState.intervalMinutes) * 60;
+                }
+            }
+
+            if (!shouldRun)
+            {
+                continue;
+            }
+
+            const std::wstring result = RunScanForPath(path);
+            {
+                std::lock_guard<std::mutex> lock(g_ScheduledScanMutex);
+                g_ScheduledScanState.lastResult = L"Last scheduled scan:\r\n" + result;
+            }
+        }
+
+        return 0;
+    }
+
+    DWORD WINAPI MonitorWorkerProc(LPVOID)
+    {
+        HANDLE waitHandles[2] = { g_StopEvent, g_MonitorWorkerEvent };
+
+        while (InterlockedCompareExchange(&g_StopRequested, 0, 0) == 0)
+        {
+            DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, 2000);
+            if (waitResult == WAIT_OBJECT_0)
+            {
+                break;
+            }
+
+            if (waitResult == WAIT_OBJECT_0 + 1 && g_MonitorWorkerEvent != nullptr)
+            {
+                ResetEvent(g_MonitorWorkerEvent);
+            }
+
+            bool enabled = false;
+            std::wstring directory;
+            bool initializeSnapshot = false;
+            {
+                std::lock_guard<std::mutex> lock(g_MonitorMutex);
+                enabled = g_MonitorState.enabled;
+                directory = g_MonitorState.directory;
+                initializeSnapshot = enabled && !g_MonitorState.snapshotInitialized;
+            }
+
+            if (!enabled || directory.empty())
+            {
+                continue;
+            }
+
+            if (initializeSnapshot)
+            {
+                std::map<std::wstring, long long> snapshot;
+                BuildDirectorySnapshot(directory, snapshot);
+                std::lock_guard<std::mutex> lock(g_MonitorMutex);
+                g_MonitorState.snapshot = std::move(snapshot);
+                g_MonitorState.snapshotInitialized = true;
+                continue;
+            }
+
+            std::vector<std::wstring> changedFiles;
+            {
+                std::lock_guard<std::mutex> lock(g_MonitorMutex);
+                changedFiles = FindNewOrChangedFiles(directory, g_MonitorState.snapshot);
+            }
+
+            if (changedFiles.empty())
+            {
+                continue;
+            }
+
+            std::wstringstream stream;
+            stream << L"Directory monitoring: " << directory << L"\r\n";
+            stream << L"New or changed files detected: " << changedFiles.size() << L"\r\n";
+            for (const std::wstring& file : changedFiles)
+            {
+                stream << L"\r\n" << RunScanForPath(file);
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(g_MonitorMutex);
+                g_MonitorState.lastResult = stream.str();
+            }
+        }
+
+        return 0;
     }
 
     DWORD WINAPI AuthWorkerProc(LPVOID)
@@ -1569,6 +2137,8 @@ namespace
 
         SignalAuthWorker();
         SignalLicenseWorker();
+        SignalScheduledScanWorker();
+        SignalMonitorWorker();
         RpcMgmtStopServerListening(nullptr);
         return 0;
     }
@@ -1745,6 +2315,280 @@ extern "C" long RpcActivateProduct(handle_t bindingHandle,
     return status;
 }
 
+extern "C" long RpcGetAvDatabaseInfo(handle_t bindingHandle,
+    long* isLoaded,
+    long* recordCount,
+    long releaseDateBufferLength,
+    wchar_t* releaseDateBuffer)
+{
+    UNREFERENCED_PARAMETER(bindingHandle);
+
+    if (isLoaded == nullptr || recordCount == nullptr || releaseDateBuffer == nullptr || releaseDateBufferLength <= 0)
+    {
+        return kRpcInvalidParameter;
+    }
+
+    if (!IsLicenseUnlocked())
+    {
+        *isLoaded = 0;
+        *recordCount = 0;
+        SetOutputString(releaseDateBuffer, releaseDateBufferLength, L"");
+        return kRpcUnauthorized;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_AvDatabaseMutex);
+        if (!g_AvDatabase.loaded)
+        {
+            // load below without holding mutex
+        }
+        else
+        {
+            *isLoaded = g_AvDatabase.loaded ? 1L : 0L;
+            *recordCount = static_cast<long>(g_AvDatabase.recordCount);
+            SetOutputString(releaseDateBuffer, releaseDateBufferLength, g_AvDatabase.releaseDate);
+            return kRpcSuccess;
+        }
+    }
+
+    const long loadStatus = LoadAvDatabaseNow();
+    if (loadStatus != kRpcSuccess)
+    {
+        *isLoaded = 0;
+        *recordCount = 0;
+        SetOutputString(releaseDateBuffer, releaseDateBufferLength, L"");
+        return loadStatus;
+    }
+
+    std::lock_guard<std::mutex> lock(g_AvDatabaseMutex);
+    *isLoaded = g_AvDatabase.loaded ? 1L : 0L;
+    *recordCount = static_cast<long>(g_AvDatabase.recordCount);
+    SetOutputString(releaseDateBuffer, releaseDateBufferLength, g_AvDatabase.releaseDate);
+    return kRpcSuccess;
+}
+
+extern "C" long RpcScanFile(handle_t bindingHandle,
+    wchar_t* filePath,
+    long resultBufferLength,
+    wchar_t* resultBuffer)
+{
+    UNREFERENCED_PARAMETER(bindingHandle);
+
+    if (filePath == nullptr || resultBuffer == nullptr || resultBufferLength <= 0)
+    {
+        return kRpcInvalidParameter;
+    }
+
+    const std::wstring path = TrimCopy(filePath);
+    if (path.empty())
+    {
+        SetOutputString(resultBuffer, resultBufferLength, L"File path is not specified.");
+        return kRpcInvalidParameter;
+    }
+
+    AvEngine::AvDatabase database;
+    const long status = CopyDatabaseForScanning(database);
+    if (status != kRpcSuccess)
+    {
+        SetOutputString(resultBuffer, resultBufferLength, L"Scan is not available. Error code: " + std::to_wstring(status));
+        return status;
+    }
+
+    SetOutputString(resultBuffer, resultBufferLength, AvEngine::ScanFile(database, path).message);
+    return kRpcSuccess;
+}
+
+extern "C" long RpcScanDirectory(handle_t bindingHandle,
+    wchar_t* directoryPath,
+    long resultBufferLength,
+    wchar_t* resultBuffer)
+{
+    UNREFERENCED_PARAMETER(bindingHandle);
+
+    if (directoryPath == nullptr || resultBuffer == nullptr || resultBufferLength <= 0)
+    {
+        return kRpcInvalidParameter;
+    }
+
+    const std::wstring path = TrimCopy(directoryPath);
+    if (path.empty())
+    {
+        SetOutputString(resultBuffer, resultBufferLength, L"Directory path is not specified.");
+        return kRpcInvalidParameter;
+    }
+
+    AvEngine::AvDatabase database;
+    const long status = CopyDatabaseForScanning(database);
+    if (status != kRpcSuccess)
+    {
+        SetOutputString(resultBuffer, resultBufferLength, L"Scan is not available. Error code: " + std::to_wstring(status));
+        return status;
+    }
+
+    SetOutputString(resultBuffer, resultBufferLength, AvEngine::ScanDirectory(database, path));
+    return kRpcSuccess;
+}
+
+extern "C" long RpcScanFixedDrives(handle_t bindingHandle,
+    long resultBufferLength,
+    wchar_t* resultBuffer)
+{
+    UNREFERENCED_PARAMETER(bindingHandle);
+
+    if (resultBuffer == nullptr || resultBufferLength <= 0)
+    {
+        return kRpcInvalidParameter;
+    }
+
+    AvEngine::AvDatabase database;
+    const long status = CopyDatabaseForScanning(database);
+    if (status != kRpcSuccess)
+    {
+        SetOutputString(resultBuffer, resultBufferLength, L"Scan is not available. Error code: " + std::to_wstring(status));
+        return status;
+    }
+
+    SetOutputString(resultBuffer, resultBufferLength, AvEngine::ScanFixedDrives(database));
+    return kRpcSuccess;
+}
+
+extern "C" long RpcSetScheduledScan(handle_t bindingHandle,
+    long enabled,
+    wchar_t* path,
+    long intervalMinutes,
+    long resultBufferLength,
+    wchar_t* resultBuffer)
+{
+    UNREFERENCED_PARAMETER(bindingHandle);
+
+    if (resultBuffer == nullptr || resultBufferLength <= 0)
+    {
+        return kRpcInvalidParameter;
+    }
+
+    if (enabled == 0)
+    {
+        std::lock_guard<std::mutex> lock(g_ScheduledScanMutex);
+        g_ScheduledScanState.enabled = false;
+        g_ScheduledScanState.lastResult = L"Scheduled scan disabled.";
+        SetOutputString(resultBuffer, resultBufferLength, g_ScheduledScanState.lastResult);
+        SignalScheduledScanWorker();
+        return kRpcSuccess;
+    }
+
+    if (!IsLicenseUnlocked())
+    {
+        SetOutputString(resultBuffer, resultBufferLength, L"Scheduled scan setup is not available: license is not active.");
+        return kRpcUnauthorized;
+    }
+
+    const std::wstring preparedPath = path == nullptr ? L"" : TrimCopy(path);
+    if (preparedPath.empty() || intervalMinutes <= 0)
+    {
+        SetOutputString(resultBuffer, resultBufferLength, L"Specify a path and a positive interval in minutes.");
+        return kRpcInvalidParameter;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_ScheduledScanMutex);
+        g_ScheduledScanState.enabled = true;
+        g_ScheduledScanState.path = preparedPath;
+        g_ScheduledScanState.intervalMinutes = static_cast<DWORD>(intervalMinutes);
+        g_ScheduledScanState.nextRunAt = GetCurrentTimeUtc() + static_cast<std::time_t>(intervalMinutes) * 60;
+        g_ScheduledScanState.lastResult = L"Scheduled scan configured. First run in " + std::to_wstring(intervalMinutes) + L" min.";
+        SetOutputString(resultBuffer, resultBufferLength, g_ScheduledScanState.lastResult);
+    }
+
+    SignalScheduledScanWorker();
+    return kRpcSuccess;
+}
+
+extern "C" long RpcGetScheduledScanResult(handle_t bindingHandle,
+    long resultBufferLength,
+    wchar_t* resultBuffer)
+{
+    UNREFERENCED_PARAMETER(bindingHandle);
+
+    if (resultBuffer == nullptr || resultBufferLength <= 0)
+    {
+        return kRpcInvalidParameter;
+    }
+
+    std::lock_guard<std::mutex> lock(g_ScheduledScanMutex);
+    SetOutputString(resultBuffer, resultBufferLength,
+        g_ScheduledScanState.lastResult.empty() ? L"No scheduled scan results yet." : g_ScheduledScanState.lastResult);
+    return kRpcSuccess;
+}
+
+extern "C" long RpcSetMonitoredDirectory(handle_t bindingHandle,
+    long enabled,
+    wchar_t* directoryPath,
+    long resultBufferLength,
+    wchar_t* resultBuffer)
+{
+    UNREFERENCED_PARAMETER(bindingHandle);
+
+    if (resultBuffer == nullptr || resultBufferLength <= 0)
+    {
+        return kRpcInvalidParameter;
+    }
+
+    if (enabled == 0)
+    {
+        std::lock_guard<std::mutex> lock(g_MonitorMutex);
+        g_MonitorState.enabled = false;
+        g_MonitorState.snapshotInitialized = false;
+        g_MonitorState.snapshot.clear();
+        g_MonitorState.lastResult = L"Directory monitoring disabled.";
+        SetOutputString(resultBuffer, resultBufferLength, g_MonitorState.lastResult);
+        SignalMonitorWorker();
+        return kRpcSuccess;
+    }
+
+    if (!IsLicenseUnlocked())
+    {
+        SetOutputString(resultBuffer, resultBufferLength, L"Directory monitoring setup is not available: license is not active.");
+        return kRpcUnauthorized;
+    }
+
+    const std::wstring preparedPath = directoryPath == nullptr ? L"" : TrimCopy(directoryPath);
+    if (preparedPath.empty())
+    {
+        SetOutputString(resultBuffer, resultBufferLength, L"Specify a directory to monitor.");
+        return kRpcInvalidParameter;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_MonitorMutex);
+        g_MonitorState.enabled = true;
+        g_MonitorState.directory = preparedPath;
+        g_MonitorState.snapshotInitialized = false;
+        g_MonitorState.snapshot.clear();
+        g_MonitorState.lastResult = L"Directory monitoring configured: " + preparedPath;
+        SetOutputString(resultBuffer, resultBufferLength, g_MonitorState.lastResult);
+    }
+
+    SignalMonitorWorker();
+    return kRpcSuccess;
+}
+
+extern "C" long RpcGetMonitorResult(handle_t bindingHandle,
+    long resultBufferLength,
+    wchar_t* resultBuffer)
+{
+    UNREFERENCED_PARAMETER(bindingHandle);
+
+    if (resultBuffer == nullptr || resultBufferLength <= 0)
+    {
+        return kRpcInvalidParameter;
+    }
+
+    std::lock_guard<std::mutex> lock(g_MonitorMutex);
+    SetOutputString(resultBuffer, resultBufferLength,
+        g_MonitorState.lastResult.empty() ? L"No monitoring results yet." : g_MonitorState.lastResult);
+    return kRpcSuccess;
+}
+
 extern "C" void RpcStopService(handle_t bindingHandle)
 {
     UNREFERENCED_PARAMETER(bindingHandle);
@@ -1771,9 +2615,25 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
     g_StopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_AuthWorkerEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_LicenseWorkerEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_ScheduledScanWorkerEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_MonitorWorkerEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
-    if (g_StopEvent == nullptr || g_AuthWorkerEvent == nullptr || g_LicenseWorkerEvent == nullptr)
+    if (g_StopEvent == nullptr ||
+        g_AuthWorkerEvent == nullptr ||
+        g_LicenseWorkerEvent == nullptr ||
+        g_ScheduledScanWorkerEvent == nullptr ||
+        g_MonitorWorkerEvent == nullptr)
     {
+        if (g_MonitorWorkerEvent != nullptr)
+        {
+            CloseHandle(g_MonitorWorkerEvent);
+            g_MonitorWorkerEvent = nullptr;
+        }
+        if (g_ScheduledScanWorkerEvent != nullptr)
+        {
+            CloseHandle(g_ScheduledScanWorkerEvent);
+            g_ScheduledScanWorkerEvent = nullptr;
+        }
         if (g_LicenseWorkerEvent != nullptr)
         {
             CloseHandle(g_LicenseWorkerEvent);
@@ -1796,8 +2656,13 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
 
     g_AuthWorkerThread = CreateThread(nullptr, 0, AuthWorkerProc, nullptr, 0, nullptr);
     g_LicenseWorkerThread = CreateThread(nullptr, 0, LicenseWorkerProc, nullptr, 0, nullptr);
+    g_ScheduledScanWorkerThread = CreateThread(nullptr, 0, ScheduledScanWorkerProc, nullptr, 0, nullptr);
+    g_MonitorWorkerThread = CreateThread(nullptr, 0, MonitorWorkerProc, nullptr, 0, nullptr);
 
-    if (g_AuthWorkerThread == nullptr || g_LicenseWorkerThread == nullptr)
+    if (g_AuthWorkerThread == nullptr ||
+        g_LicenseWorkerThread == nullptr ||
+        g_ScheduledScanWorkerThread == nullptr ||
+        g_MonitorWorkerThread == nullptr)
     {
         if (g_StopEvent != nullptr)
         {
@@ -1814,11 +2679,25 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
             CloseHandle(g_LicenseWorkerThread);
             g_LicenseWorkerThread = nullptr;
         }
+        if (g_ScheduledScanWorkerThread != nullptr)
+        {
+            CloseHandle(g_ScheduledScanWorkerThread);
+            g_ScheduledScanWorkerThread = nullptr;
+        }
+        if (g_MonitorWorkerThread != nullptr)
+        {
+            CloseHandle(g_MonitorWorkerThread);
+            g_MonitorWorkerThread = nullptr;
+        }
 
+        CloseHandle(g_MonitorWorkerEvent);
+        CloseHandle(g_ScheduledScanWorkerEvent);
         CloseHandle(g_LicenseWorkerEvent);
         CloseHandle(g_AuthWorkerEvent);
         CloseHandle(g_StopEvent);
 
+        g_MonitorWorkerEvent = nullptr;
+        g_ScheduledScanWorkerEvent = nullptr;
         g_LicenseWorkerEvent = nullptr;
         g_AuthWorkerEvent = nullptr;
         g_StopEvent = nullptr;
@@ -1833,15 +2712,27 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
         SetEvent(g_StopEvent);
         SignalAuthWorker();
         SignalLicenseWorker();
+        SignalScheduledScanWorker();
+        SignalMonitorWorker();
         WaitForSingleObject(g_AuthWorkerThread, 5000);
         WaitForSingleObject(g_LicenseWorkerThread, 5000);
+        WaitForSingleObject(g_ScheduledScanWorkerThread, 5000);
+        WaitForSingleObject(g_MonitorWorkerThread, 5000);
         CloseHandle(g_AuthWorkerThread);
         CloseHandle(g_LicenseWorkerThread);
+        CloseHandle(g_ScheduledScanWorkerThread);
+        CloseHandle(g_MonitorWorkerThread);
         g_AuthWorkerThread = nullptr;
         g_LicenseWorkerThread = nullptr;
+        g_ScheduledScanWorkerThread = nullptr;
+        g_MonitorWorkerThread = nullptr;
+        CloseHandle(g_MonitorWorkerEvent);
+        CloseHandle(g_ScheduledScanWorkerEvent);
         CloseHandle(g_LicenseWorkerEvent);
         CloseHandle(g_AuthWorkerEvent);
         CloseHandle(g_StopEvent);
+        g_MonitorWorkerEvent = nullptr;
+        g_ScheduledScanWorkerEvent = nullptr;
         g_LicenseWorkerEvent = nullptr;
         g_AuthWorkerEvent = nullptr;
         g_StopEvent = nullptr;
@@ -1860,6 +2751,8 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
 
     SignalAuthWorker();
     SignalLicenseWorker();
+    SignalScheduledScanWorker();
+    SignalMonitorWorker();
 
     if (g_AuthWorkerThread != nullptr)
     {
@@ -1873,6 +2766,32 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
         WaitForSingleObject(g_LicenseWorkerThread, 5000);
         CloseHandle(g_LicenseWorkerThread);
         g_LicenseWorkerThread = nullptr;
+    }
+
+    if (g_ScheduledScanWorkerThread != nullptr)
+    {
+        WaitForSingleObject(g_ScheduledScanWorkerThread, 5000);
+        CloseHandle(g_ScheduledScanWorkerThread);
+        g_ScheduledScanWorkerThread = nullptr;
+    }
+
+    if (g_MonitorWorkerThread != nullptr)
+    {
+        WaitForSingleObject(g_MonitorWorkerThread, 5000);
+        CloseHandle(g_MonitorWorkerThread);
+        g_MonitorWorkerThread = nullptr;
+    }
+
+    if (g_MonitorWorkerEvent != nullptr)
+    {
+        CloseHandle(g_MonitorWorkerEvent);
+        g_MonitorWorkerEvent = nullptr;
+    }
+
+    if (g_ScheduledScanWorkerEvent != nullptr)
+    {
+        CloseHandle(g_ScheduledScanWorkerEvent);
+        g_ScheduledScanWorkerEvent = nullptr;
     }
 
     if (g_LicenseWorkerEvent != nullptr)

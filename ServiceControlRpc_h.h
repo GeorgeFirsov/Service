@@ -88,6 +88,55 @@ long RpcActivateProduct(
     /* [in] */ long errorMessageBufferLength,
     /* [size_is][string][out] */ wchar_t *errorMessageBuffer);
 
+long RpcGetAvDatabaseInfo( 
+    /* [in] */ handle_t bindingHandle,
+    /* [out] */ long *isLoaded,
+    /* [out] */ long *recordCount,
+    /* [in] */ long releaseDateBufferLength,
+    /* [size_is][string][out] */ wchar_t *releaseDateBuffer);
+
+long RpcScanFile( 
+    /* [in] */ handle_t bindingHandle,
+    /* [string][in] */ wchar_t *filePath,
+    /* [in] */ long resultBufferLength,
+    /* [size_is][string][out] */ wchar_t *resultBuffer);
+
+long RpcScanDirectory( 
+    /* [in] */ handle_t bindingHandle,
+    /* [string][in] */ wchar_t *directoryPath,
+    /* [in] */ long resultBufferLength,
+    /* [size_is][string][out] */ wchar_t *resultBuffer);
+
+long RpcScanFixedDrives( 
+    /* [in] */ handle_t bindingHandle,
+    /* [in] */ long resultBufferLength,
+    /* [size_is][string][out] */ wchar_t *resultBuffer);
+
+long RpcSetScheduledScan( 
+    /* [in] */ handle_t bindingHandle,
+    /* [in] */ long enabled,
+    /* [string][in] */ wchar_t *path,
+    /* [in] */ long intervalMinutes,
+    /* [in] */ long resultBufferLength,
+    /* [size_is][string][out] */ wchar_t *resultBuffer);
+
+long RpcGetScheduledScanResult( 
+    /* [in] */ handle_t bindingHandle,
+    /* [in] */ long resultBufferLength,
+    /* [size_is][string][out] */ wchar_t *resultBuffer);
+
+long RpcSetMonitoredDirectory( 
+    /* [in] */ handle_t bindingHandle,
+    /* [in] */ long enabled,
+    /* [string][in] */ wchar_t *directoryPath,
+    /* [in] */ long resultBufferLength,
+    /* [size_is][string][out] */ wchar_t *resultBuffer);
+
+long RpcGetMonitorResult( 
+    /* [in] */ handle_t bindingHandle,
+    /* [in] */ long resultBufferLength,
+    /* [size_is][string][out] */ wchar_t *resultBuffer);
+
 void RpcStopService( 
     /* [in] */ handle_t bindingHandle);
 
