@@ -7,6 +7,7 @@
 #include "ZIoVPO_service.h"
 #include "ServiceControlRpc_h.h"
 #include "AvEngine.h"
+#include "AvDatabaseStorage.h"
 
 #include <windows.h>
 #include <wtsapi32.h>
@@ -14,6 +15,7 @@
 #include <iphlpapi.h>
 #include <winhttp.h>
 #include <rpc.h>
+#include <aclapi.h>
 
 #include <algorithm>
 #include <cctype>
@@ -21,11 +23,16 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
+
+#ifndef ERROR_BAD_SIGNATURE
+#define ERROR_BAD_SIGNATURE 1918L
+#endif
 
 #pragma comment(lib, "Advapi32.lib")
 #pragma comment(lib, "Rpcrt4.lib")
@@ -105,6 +112,15 @@ namespace
         std::wstring body;
     };
 
+    struct HttpBinaryResponse
+    {
+        bool transportOk = false;
+        DWORD transportError = ERROR_SUCCESS;
+        DWORD statusCode = 0;
+        std::string contentType;
+        std::vector<unsigned char> body;
+    };
+
     struct ScheduledScanState
     {
         bool enabled = false;
@@ -143,17 +159,91 @@ namespace
     HANDLE g_LicenseWorkerEvent = nullptr;
     HANDLE g_ScheduledScanWorkerEvent = nullptr;
     HANDLE g_MonitorWorkerEvent = nullptr;
+    HANDLE g_AvUpdateWorkerEvent = nullptr;
     HANDLE g_AuthWorkerThread = nullptr;
     HANDLE g_LicenseWorkerThread = nullptr;
     HANDLE g_ScheduledScanWorkerThread = nullptr;
     HANDLE g_MonitorWorkerThread = nullptr;
+    HANDLE g_AvUpdateWorkerThread = nullptr;
 
     volatile LONG g_StopRequested = 0;
 
     void ClearAvDatabase();
+    bool IsLicenseUnlocked();
     long LoadAvDatabaseNow();
+    long UpdateAvDatabaseNow(bool forceFullUpdate);
+    bool DatabasePackageExistsInDirectory(const std::wstring& directory);
+    bool AnyProgramDataDatabasePackageExists();
     long CopyDatabaseForScanning(AvEngine::AvDatabase& database);
     std::wstring RunScanForPath(const std::wstring& path);
+
+    bool ProtectCurrentServiceProcessFromUserTermination()
+    {
+        SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+        PSID usersSid = nullptr;
+
+        if (!AllocateAndInitializeSid(
+            &ntAuthority,
+            2,
+            SECURITY_BUILTIN_DOMAIN_RID,
+            DOMAIN_ALIAS_RID_USERS,
+            0, 0, 0, 0, 0, 0,
+            &usersSid))
+        {
+            return false;
+        }
+
+        PSECURITY_DESCRIPTOR securityDescriptor = nullptr;
+        PACL oldDacl = nullptr;
+        PACL newDacl = nullptr;
+
+        DWORD status = GetSecurityInfo(
+            GetCurrentProcess(),
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            nullptr,
+            nullptr,
+            &oldDacl,
+            nullptr,
+            &securityDescriptor);
+
+        if (status == ERROR_SUCCESS)
+        {
+            EXPLICIT_ACCESSW denyEntry = {};
+            denyEntry.grfAccessPermissions = PROCESS_TERMINATE;
+            denyEntry.grfAccessMode = DENY_ACCESS;
+            denyEntry.grfInheritance = NO_INHERITANCE;
+            BuildTrusteeWithSidW(&denyEntry.Trustee, usersSid);
+
+            status = SetEntriesInAclW(1, &denyEntry, oldDacl, &newDacl);
+            if (status == ERROR_SUCCESS)
+            {
+                status = SetSecurityInfo(
+                    GetCurrentProcess(),
+                    SE_KERNEL_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    nullptr,
+                    nullptr,
+                    newDacl,
+                    nullptr);
+            }
+        }
+
+        if (newDacl != nullptr)
+        {
+            LocalFree(newDacl);
+        }
+        if (securityDescriptor != nullptr)
+        {
+            LocalFree(securityDescriptor);
+        }
+        if (usersSid != nullptr)
+        {
+            FreeSid(usersSid);
+        }
+
+        return status == ERROR_SUCCESS;
+    }
 
     std::time_t GetCurrentTimeUtc()
     {
@@ -595,6 +685,38 @@ namespace
         }
 
         return true;
+    }
+
+    std::wstring BuildRequestPath(const UrlParts& urlParts, const std::wstring& path)
+    {
+        std::wstring fullPath = urlParts.basePath;
+        if (!path.empty())
+        {
+            if (fullPath.empty())
+            {
+                fullPath = path;
+            }
+            else
+            {
+                const bool baseEndsWithSlash = fullPath.back() == L'/';
+                const bool pathStartsWithSlash = path.front() == L'/';
+                if (baseEndsWithSlash && pathStartsWithSlash)
+                {
+                    fullPath.pop_back();
+                    fullPath += path;
+                }
+                else if (!baseEndsWithSlash && !pathStartsWithSlash)
+                {
+                    fullPath += L'/';
+                    fullPath += path;
+                }
+                else
+                {
+                    fullPath += path;
+                }
+            }
+        }
+        return fullPath.empty() ? std::wstring(L"/") : fullPath;
     }
 
     HttpResponse PostJson(const std::wstring& path, const std::wstring& jsonBody, const std::wstring& bearerToken)
@@ -1290,6 +1412,14 @@ namespace
         }
     }
 
+    void SignalAvUpdateWorker()
+    {
+        if (g_AvUpdateWorkerEvent != nullptr)
+        {
+            SetEvent(g_AvUpdateWorkerEvent);
+        }
+    }
+
     void ClearAuthAndLicenseState()
     {
         {
@@ -1301,6 +1431,7 @@ namespace
         SignalLicenseWorker();
         SignalScheduledScanWorker();
         SignalMonitorWorker();
+        SignalAvUpdateWorker();
     }
 
     std::wstring GetComputerNameString()
@@ -1560,39 +1691,648 @@ namespace
         return kRpcSuccess;
     }
 
-    long LoadAvDatabaseNow()
+    HttpBinaryResponse RequestBinary(const std::wstring& method,
+        const std::wstring& path,
+        const std::vector<unsigned char>& requestBody,
+        const std::wstring& contentType,
+        const std::wstring& bearerToken)
     {
-        HttpResponse response;
-        const long authStatus = AuthorizedGetJson(L"/api/signatures", response);
-        if (authStatus != kRpcSuccess)
+        HttpBinaryResponse response;
+        UrlParts urlParts;
+        if (!ParseBaseUrl(GetServerBaseUrl(), urlParts))
         {
-            ClearAvDatabase();
-            return authStatus;
+            response.transportError = ERROR_INVALID_PARAMETER;
+            return response;
         }
 
-        if (response.statusCode == kHttpForbidden || response.statusCode == kHttpUnauthorized)
+        HINTERNET sessionHandle = WinHttpOpen(L"ZIoVPOService/1.0",
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS,
+            0);
+        if (sessionHandle == nullptr)
         {
-            ClearAvDatabase();
+            response.transportError = GetLastError();
+            return response;
+        }
+
+        DWORD secureProtocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(sessionHandle, WINHTTP_OPTION_SECURE_PROTOCOLS, &secureProtocols, sizeof(secureProtocols));
+
+        HINTERNET connectHandle = WinHttpConnect(sessionHandle, urlParts.host.c_str(), urlParts.port, 0);
+        if (connectHandle == nullptr)
+        {
+            response.transportError = GetLastError();
+            WinHttpCloseHandle(sessionHandle);
+            return response;
+        }
+
+        const DWORD requestFlags = urlParts.secure ? WINHTTP_FLAG_SECURE : 0;
+        const std::wstring fullPath = BuildRequestPath(urlParts, path);
+        HINTERNET requestHandle = WinHttpOpenRequest(connectHandle,
+            method.c_str(),
+            fullPath.c_str(),
+            nullptr,
+            WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES,
+            requestFlags);
+        if (requestHandle == nullptr)
+        {
+            response.transportError = GetLastError();
+            WinHttpCloseHandle(connectHandle);
+            WinHttpCloseHandle(sessionHandle);
+            return response;
+        }
+
+        WinHttpSetTimeouts(requestHandle, 5000, 5000, 15000, 15000);
+        if (urlParts.secure)
+        {
+            DWORD securityFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
+                SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+                SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+            WinHttpSetOption(requestHandle, WINHTTP_OPTION_SECURITY_FLAGS, &securityFlags, sizeof(securityFlags));
+        }
+
+        std::wstring headers = L"Accept: multipart/mixed\r\n";
+        if (!contentType.empty())
+        {
+            headers += L"Content-Type: " + contentType + L"\r\n";
+        }
+        if (!bearerToken.empty())
+        {
+            headers += L"Authorization: Bearer " + bearerToken + L"\r\n";
+        }
+
+        const DWORD bodyLength = static_cast<DWORD>(requestBody.size());
+        if (!WinHttpSendRequest(requestHandle,
+            headers.c_str(),
+            static_cast<DWORD>(headers.length()),
+            WINHTTP_NO_REQUEST_DATA,
+            0,
+            bodyLength,
+            0))
+        {
+            response.transportError = GetLastError();
+            WinHttpCloseHandle(requestHandle);
+            WinHttpCloseHandle(connectHandle);
+            WinHttpCloseHandle(sessionHandle);
+            return response;
+        }
+
+        if (bodyLength > 0)
+        {
+            DWORD written = 0;
+            if (!WinHttpWriteData(requestHandle, requestBody.data(), bodyLength, &written) || written != bodyLength)
+            {
+                response.transportError = GetLastError();
+                WinHttpCloseHandle(requestHandle);
+                WinHttpCloseHandle(connectHandle);
+                WinHttpCloseHandle(sessionHandle);
+                return response;
+            }
+        }
+
+        if (!WinHttpReceiveResponse(requestHandle, nullptr))
+        {
+            response.transportError = GetLastError();
+            WinHttpCloseHandle(requestHandle);
+            WinHttpCloseHandle(connectHandle);
+            WinHttpCloseHandle(sessionHandle);
+            return response;
+        }
+
+        DWORD statusCode = 0;
+        DWORD statusSize = sizeof(statusCode);
+        if (!WinHttpQueryHeaders(requestHandle,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &statusCode,
+            &statusSize,
+            WINHTTP_NO_HEADER_INDEX))
+        {
+            response.transportError = GetLastError();
+            WinHttpCloseHandle(requestHandle);
+            WinHttpCloseHandle(connectHandle);
+            WinHttpCloseHandle(sessionHandle);
+            return response;
+        }
+
+        wchar_t contentTypeBuffer[512] = {};
+        DWORD contentTypeSize = sizeof(contentTypeBuffer);
+        if (WinHttpQueryHeaders(requestHandle,
+            WINHTTP_QUERY_CONTENT_TYPE,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            contentTypeBuffer,
+            &contentTypeSize,
+            WINHTTP_NO_HEADER_INDEX))
+        {
+            response.contentType = WideToUtf8(contentTypeBuffer);
+        }
+
+        response.statusCode = statusCode;
+        response.transportOk = true;
+        response.transportError = ERROR_SUCCESS;
+
+        while (true)
+        {
+            DWORD available = 0;
+            if (!WinHttpQueryDataAvailable(requestHandle, &available))
+            {
+                response.transportOk = false;
+                response.transportError = GetLastError();
+                break;
+            }
+            if (available == 0)
+            {
+                break;
+            }
+
+            const size_t oldSize = response.body.size();
+            response.body.resize(oldSize + available);
+            DWORD downloaded = 0;
+            if (!WinHttpReadData(requestHandle, response.body.data() + oldSize, available, &downloaded))
+            {
+                response.transportOk = false;
+                response.transportError = GetLastError();
+                break;
+            }
+            response.body.resize(oldSize + downloaded);
+            if (downloaded == 0)
+            {
+                break;
+            }
+        }
+
+        WinHttpCloseHandle(requestHandle);
+        WinHttpCloseHandle(connectHandle);
+        WinHttpCloseHandle(sessionHandle);
+        return response;
+    }
+
+    bool ExtractMultipartParts(const HttpBinaryResponse& response, AvDatabaseStorage::BinaryPackage& package)
+    {
+        package = {};
+        if (response.body.empty())
+        {
+            return false;
+        }
+
+        std::string bodyText(reinterpret_cast<const char*>(response.body.data()), response.body.size());
+        std::string boundary;
+        const std::string boundaryKey = "boundary=";
+        size_t boundaryPos = response.contentType.find(boundaryKey);
+        if (boundaryPos != std::string::npos)
+        {
+            boundary = response.contentType.substr(boundaryPos + boundaryKey.size());
+            if (!boundary.empty() && boundary.front() == '"')
+            {
+                boundary.erase(boundary.begin());
+                const size_t quote = boundary.find('"');
+                if (quote != std::string::npos)
+                {
+                    boundary = boundary.substr(0, quote);
+                }
+            }
+            const size_t semicolon = boundary.find(';');
+            if (semicolon != std::string::npos)
+            {
+                boundary = boundary.substr(0, semicolon);
+            }
+        }
+
+        if (boundary.empty())
+        {
+            if (bodyText.rfind("--", 0) != 0)
+            {
+                return false;
+            }
+            const size_t lineEnd = bodyText.find("\r\n");
+            if (lineEnd == std::string::npos || lineEnd <= 2)
+            {
+                return false;
+            }
+            boundary = bodyText.substr(2, lineEnd - 2);
+        }
+
+        const std::string delimiter = "--" + boundary;
+        size_t searchPos = 0;
+        int partIndex = 0;
+        while (true)
+        {
+            size_t partStart = bodyText.find(delimiter, searchPos);
+            if (partStart == std::string::npos)
+            {
+                break;
+            }
+            partStart += delimiter.size();
+            if (partStart + 2 <= bodyText.size() && bodyText.compare(partStart, 2, "--") == 0)
+            {
+                break;
+            }
+            if (partStart + 2 <= bodyText.size() && bodyText.compare(partStart, 2, "\r\n") == 0)
+            {
+                partStart += 2;
+            }
+
+            const size_t headerEnd = bodyText.find("\r\n\r\n", partStart);
+            if (headerEnd == std::string::npos)
+            {
+                break;
+            }
+            const std::string headers = bodyText.substr(partStart, headerEnd - partStart);
+            const size_t contentStart = headerEnd + 4;
+            size_t contentEnd = bodyText.find("\r\n" + delimiter, contentStart);
+            if (contentEnd == std::string::npos)
+            {
+                contentEnd = bodyText.find(delimiter, contentStart);
+            }
+            if (contentEnd == std::string::npos || contentEnd < contentStart)
+            {
+                break;
+            }
+
+            std::vector<unsigned char> partBytes(
+                response.body.begin() + static_cast<std::ptrdiff_t>(contentStart),
+                response.body.begin() + static_cast<std::ptrdiff_t>(contentEnd));
+
+            if (headers.find("manifest.bin") != std::string::npos || headers.find("name=\"manifest\"") != std::string::npos || partIndex == 0)
+            {
+                package.manifest = std::move(partBytes);
+            }
+            else if (headers.find("data.bin") != std::string::npos || headers.find("name=\"data\"") != std::string::npos || partIndex == 1)
+            {
+                package.data = std::move(partBytes);
+            }
+
+            ++partIndex;
+            searchPos = contentEnd + 2;
+        }
+
+        return !package.manifest.empty() && !package.data.empty();
+    }
+
+    long AuthorizedGetBinary(const std::wstring& path, HttpBinaryResponse& response)
+    {
+        std::wstring accessToken;
+        {
+            std::lock_guard<std::mutex> lock(g_StateMutex);
+            accessToken = g_AuthState.accessToken;
+        }
+        if (accessToken.empty())
+        {
             return kRpcUnauthorized;
         }
 
-        if (response.statusCode != kHttpOk)
+        response = RequestBinary(L"GET", path, {}, L"", accessToken);
+        if (!response.transportOk)
         {
-            ClearAvDatabase();
-            return kRpcGenericFailure;
+            return response.transportError != ERROR_SUCCESS ? static_cast<long>(response.transportError) : kRpcGenericFailure;
+        }
+        if (response.statusCode == kHttpUnauthorized)
+        {
+            const long refreshStatus = RefreshTokensNow(true);
+            if (refreshStatus != kRpcSuccess)
+            {
+                return refreshStatus;
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_StateMutex);
+                accessToken = g_AuthState.accessToken;
+            }
+            response = RequestBinary(L"GET", path, {}, L"", accessToken);
+            if (!response.transportOk)
+            {
+                return response.transportError != ERROR_SUCCESS ? static_cast<long>(response.transportError) : kRpcGenericFailure;
+            }
+        }
+        return kRpcSuccess;
+    }
+
+    long AuthorizedPostBinary(const std::wstring& path, const std::wstring& requestBody, HttpBinaryResponse& response)
+    {
+        std::wstring accessToken;
+        {
+            std::lock_guard<std::mutex> lock(g_StateMutex);
+            accessToken = g_AuthState.accessToken;
+        }
+        if (accessToken.empty())
+        {
+            return kRpcUnauthorized;
         }
 
-        AvEngine::AvDatabase database;
-        std::wstring parseError;
-        if (!AvEngine::BuildDatabaseFromJson(response.body, database, parseError))
+        const std::string bodyUtf8 = WideToUtf8(requestBody);
+        const std::vector<unsigned char> bodyBytes(bodyUtf8.begin(), bodyUtf8.end());
+        response = RequestBinary(L"POST", path, bodyBytes, L"application/json", accessToken);
+        if (!response.transportOk)
         {
-            ClearAvDatabase();
+            return response.transportError != ERROR_SUCCESS ? static_cast<long>(response.transportError) : kRpcGenericFailure;
+        }
+        if (response.statusCode == kHttpUnauthorized)
+        {
+            const long refreshStatus = RefreshTokensNow(true);
+            if (refreshStatus != kRpcSuccess)
+            {
+                return refreshStatus;
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_StateMutex);
+                accessToken = g_AuthState.accessToken;
+            }
+            response = RequestBinary(L"POST", path, bodyBytes, L"application/json", accessToken);
+            if (!response.transportOk)
+            {
+                return response.transportError != ERROR_SUCCESS ? static_cast<long>(response.transportError) : kRpcGenericFailure;
+            }
+        }
+        return kRpcSuccess;
+    }
+
+    std::vector<AvEngine::AvRecord> FlattenDatabaseRecords(const AvEngine::AvDatabase& database)
+    {
+        std::vector<AvEngine::AvRecord> records;
+        records.reserve(database.recordCount);
+        for (const auto& item : database.recordsByPrefix)
+        {
+            records.insert(records.end(), item.second.begin(), item.second.end());
+        }
+        return records;
+    }
+
+    bool MergeDatabases(const AvEngine::AvDatabase& baseDatabase, const AvEngine::AvDatabase& additionalDatabase, AvEngine::AvDatabase& mergedDatabase)
+    {
+        std::vector<AvEngine::AvRecord> records = FlattenDatabaseRecords(baseDatabase);
+        const std::vector<AvEngine::AvRecord> additionalRecords = FlattenDatabaseRecords(additionalDatabase);
+        records.insert(records.end(), additionalRecords.begin(), additionalRecords.end());
+
+        std::wstring errorMessage;
+        return AvEngine::BuildDatabaseFromRecords(records, baseDatabase.releaseDate, mergedDatabase, errorMessage);
+    }
+
+    std::wstring BuildIdsJson(const std::vector<std::wstring>& ids)
+    {
+        std::wstring json = L"{\"ids\":[";
+        bool first = true;
+        for (const std::wstring& id : ids)
+        {
+            if (id.empty())
+            {
+                continue;
+            }
+            if (!first)
+            {
+                json += L",";
+            }
+            json += L"\"" + JsonEscape(id) + L"\"";
+            first = false;
+        }
+        json += L"]}";
+        return json;
+    }
+
+    long TryRepairInvalidRecordsFromServer(AvDatabaseStorage::LoadResult& loadResult)
+    {
+        if (loadResult.invalidRecordIds.empty() || !IsLicenseUnlocked())
+        {
+            return kRpcSuccess;
+        }
+
+        HttpBinaryResponse response;
+        const long status = AuthorizedPostBinary(L"/api/binary/signatures/by-ids", BuildIdsJson(loadResult.invalidRecordIds), response);
+        if (status != kRpcSuccess || response.statusCode != kHttpOk)
+        {
+            return status == kRpcSuccess ? kRpcGenericFailure : status;
+        }
+
+        AvDatabaseStorage::BinaryPackage package;
+        if (!ExtractMultipartParts(response, package))
+        {
             return kRpcInvalidData;
         }
 
-        std::lock_guard<std::mutex> lock(g_AvDatabaseMutex);
-        g_AvDatabase = database;
+        AvDatabaseStorage::LoadResult fetched;
+        if (!AvDatabaseStorage::LoadFromPackage(package, AvDatabaseStorage::GetPublicCertificatePath(), fetched))
+        {
+            return kRpcInvalidData;
+        }
+
+        AvEngine::AvDatabase merged;
+        if (!MergeDatabases(loadResult.database, fetched.database, merged))
+        {
+            return kRpcInvalidData;
+        }
+
+        loadResult.database = merged;
+        loadResult.invalidRecordIds.clear();
         return kRpcSuccess;
+    }
+
+    bool ApplyLoadedDatabase(AvDatabaseStorage::LoadResult& loadResult)
+    {
+        if (!loadResult.success)
+        {
+            return false;
+        }
+
+        TryRepairInvalidRecordsFromServer(loadResult);
+
+        std::lock_guard<std::mutex> lock(g_AvDatabaseMutex);
+        g_AvDatabase = loadResult.database;
+        return true;
+    }
+
+    long LoadDatabaseFromDirectoryAndApply(const std::wstring& directory)
+    {
+        AvDatabaseStorage::LoadResult result;
+        if (!AvDatabaseStorage::LoadFromDirectory(directory, AvDatabaseStorage::GetPublicCertificatePath(), result))
+        {
+            return result.manifestSignatureFailed ? ERROR_BAD_SIGNATURE : kRpcInvalidData;
+        }
+        return ApplyLoadedDatabase(result) ? kRpcSuccess : kRpcInvalidData;
+    }
+
+    long DownloadFullDatabasePackage(AvDatabaseStorage::BinaryPackage& package)
+    {
+        HttpBinaryResponse response;
+        const long status = AuthorizedGetBinary(L"/api/binary/signatures/full", response);
+        if (status != kRpcSuccess)
+        {
+            return status;
+        }
+        if (response.statusCode == kHttpForbidden || response.statusCode == kHttpUnauthorized)
+        {
+            return kRpcUnauthorized;
+        }
+        if (response.statusCode != kHttpOk)
+        {
+            return kRpcGenericFailure;
+        }
+        return ExtractMultipartParts(response, package) ? kRpcSuccess : kRpcInvalidData;
+    }
+
+    long LoadDefaultDatabaseAndApply()
+    {
+        AvDatabaseStorage::LoadResult defaultResult;
+        if (!AvDatabaseStorage::LoadFromDirectory(
+            AvDatabaseStorage::GetDefaultDatabaseDirectory(),
+            AvDatabaseStorage::GetPublicCertificatePath(),
+            defaultResult))
+        {
+            return defaultResult.manifestSignatureFailed ? ERROR_BAD_SIGNATURE : kRpcInvalidData;
+        }
+
+        return ApplyLoadedDatabase(defaultResult) ? kRpcSuccess : kRpcInvalidData;
+    }
+
+    long RestoreBackupDatabaseAndApply(const std::wstring& currentDirectory, const std::wstring& backupDirectory)
+    {
+        AvDatabaseStorage::LoadResult backupResult;
+        if (!AvDatabaseStorage::LoadFromDirectory(backupDirectory, AvDatabaseStorage::GetPublicCertificatePath(), backupResult))
+        {
+            return backupResult.manifestSignatureFailed ? ERROR_BAD_SIGNATURE : kRpcInvalidData;
+        }
+
+        std::wstring copyError;
+        AvDatabaseStorage::CopyDirectoryFiles(backupDirectory, currentDirectory, copyError);
+        return ApplyLoadedDatabase(backupResult) ? kRpcSuccess : kRpcInvalidData;
+    }
+
+    long UpdateAvDatabaseNow(bool forceFullUpdate)
+    {
+        UNREFERENCED_PARAMETER(forceFullUpdate);
+
+        if (!IsLicenseUnlocked())
+        {
+            return kRpcUnauthorized;
+        }
+
+        const std::wstring currentDirectory = AvDatabaseStorage::GetProgramDataDatabaseDirectory();
+        const std::wstring backupDirectory = AvDatabaseStorage::GetProgramDataBackupDirectory();
+        std::wstring storageError;
+
+        const bool hadCurrentDatabase = DatabasePackageExistsInDirectory(currentDirectory);
+        if (hadCurrentDatabase)
+        {
+            AvDatabaseStorage::LoadResult backupCandidate;
+            if (AvDatabaseStorage::LoadFromDirectory(currentDirectory, AvDatabaseStorage::GetPublicCertificatePath(), backupCandidate))
+            {
+                AvDatabaseStorage::CopyDirectoryFiles(currentDirectory, backupDirectory, storageError);
+            }
+        }
+
+        AvDatabaseStorage::BinaryPackage downloadedPackage;
+        const long downloadStatus = DownloadFullDatabasePackage(downloadedPackage);
+        if (downloadStatus != kRpcSuccess)
+        {
+            return downloadStatus;
+        }
+
+        if (!AvDatabaseStorage::SavePackageToDirectory(currentDirectory, downloadedPackage, storageError))
+        {
+            return kRpcGenericFailure;
+        }
+
+        AvDatabaseStorage::LoadResult loaded;
+        if (AvDatabaseStorage::LoadFromDirectory(currentDirectory, AvDatabaseStorage::GetPublicCertificatePath(), loaded) && ApplyLoadedDatabase(loaded))
+        {
+            if (!DatabasePackageExistsInDirectory(backupDirectory))
+            {
+                AvDatabaseStorage::CopyDirectoryFiles(currentDirectory, backupDirectory, storageError);
+            }
+            return kRpcSuccess;
+        }
+
+        if (DatabasePackageExistsInDirectory(backupDirectory) &&
+            AvDatabaseStorage::CopyDirectoryFiles(backupDirectory, currentDirectory, storageError))
+        {
+            const long restoreStatus = LoadDatabaseFromDirectoryAndApply(currentDirectory);
+            if (restoreStatus == kRpcSuccess)
+            {
+                return restoreStatus;
+            }
+        }
+
+        return LoadDefaultDatabaseAndApply();
+    }
+
+    bool DatabasePackageExistsInDirectory(const std::wstring& directory)
+    {
+        if (directory.empty())
+        {
+            return false;
+        }
+
+        std::error_code manifestError;
+        std::error_code dataError;
+        const std::filesystem::path directoryPath(directory);
+        const std::filesystem::path manifestPath = directoryPath / L"manifest.bin";
+        const std::filesystem::path dataPath = directoryPath / L"data.bin";
+
+        return std::filesystem::is_regular_file(manifestPath, manifestError) &&
+            std::filesystem::is_regular_file(dataPath, dataError);
+    }
+
+    bool AnyProgramDataDatabasePackageExists()
+    {
+        return DatabasePackageExistsInDirectory(AvDatabaseStorage::GetProgramDataDatabaseDirectory()) ||
+            DatabasePackageExistsInDirectory(AvDatabaseStorage::GetProgramDataBackupDirectory());
+    }
+
+    long LoadAvDatabaseNow()
+    {
+        const std::wstring currentDirectory = AvDatabaseStorage::GetProgramDataDatabaseDirectory();
+        const std::wstring backupDirectory = AvDatabaseStorage::GetProgramDataBackupDirectory();
+
+        const bool currentExists = DatabasePackageExistsInDirectory(currentDirectory);
+        const bool backupExists = DatabasePackageExistsInDirectory(backupDirectory);
+
+        AvDatabaseStorage::LoadResult currentResult;
+        if (currentExists &&
+            AvDatabaseStorage::LoadFromDirectory(currentDirectory, AvDatabaseStorage::GetPublicCertificatePath(), currentResult))
+        {
+            ApplyLoadedDatabase(currentResult);
+            return kRpcSuccess;
+        }
+
+        if (currentExists && currentResult.manifestSignatureFailed && IsLicenseUnlocked())
+        {
+            const long updateStatus = UpdateAvDatabaseNow(true);
+            if (updateStatus == kRpcSuccess)
+            {
+                return kRpcSuccess;
+            }
+        }
+
+        if (backupExists)
+        {
+            const long restoreStatus = RestoreBackupDatabaseAndApply(currentDirectory, backupDirectory);
+            if (restoreStatus == kRpcSuccess)
+            {
+                return kRpcSuccess;
+            }
+        }
+
+        if (!currentExists && !backupExists && IsLicenseUnlocked())
+        {
+            const long updateStatus = UpdateAvDatabaseNow(true);
+            if (updateStatus == kRpcSuccess)
+            {
+                return kRpcSuccess;
+            }
+        }
+
+        const long defaultStatus = LoadDefaultDatabaseAndApply();
+        if (defaultStatus == kRpcSuccess)
+        {
+            return kRpcSuccess;
+        }
+
+        ClearAvDatabase();
+        if (currentResult.manifestSignatureFailed)
+        {
+            return ERROR_BAD_SIGNATURE;
+        }
+        return defaultStatus;
     }
 
     bool IsLicenseUnlocked()
@@ -1690,6 +2430,7 @@ namespace
         if (IsLicenseUnlocked())
         {
             LoadAvDatabaseNow();
+            SignalAvUpdateWorker();
         }
         else
         {
@@ -1877,6 +2618,33 @@ namespace
 
         snapshot = std::move(current);
         return changedFiles;
+    }
+
+    DWORD WINAPI AvUpdateWorkerProc(LPVOID)
+    {
+        constexpr DWORD kUpdateIntervalMs = 5 * 1000;
+        HANDLE waitHandles[2] = { g_StopEvent, g_AvUpdateWorkerEvent };
+
+        while (InterlockedCompareExchange(&g_StopRequested, 0, 0) == 0)
+        {
+            const DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, kUpdateIntervalMs);
+            if (waitResult == WAIT_OBJECT_0)
+            {
+                break;
+            }
+            if (waitResult == WAIT_OBJECT_0 + 1 && g_AvUpdateWorkerEvent != nullptr)
+            {
+                ResetEvent(g_AvUpdateWorkerEvent);
+                continue;
+            }
+
+            if (waitResult == WAIT_TIMEOUT && IsLicenseUnlocked())
+            {
+                UpdateAvDatabaseNow(false);
+            }
+        }
+
+        return 0;
     }
 
     DWORD WINAPI ScheduledScanWorkerProc(LPVOID)
@@ -2139,6 +2907,7 @@ namespace
         SignalLicenseWorker();
         SignalScheduledScanWorker();
         SignalMonitorWorker();
+        SignalAvUpdateWorker();
         RpcMgmtStopServerListening(nullptr);
         return 0;
     }
@@ -2589,9 +3358,47 @@ extern "C" long RpcGetMonitorResult(handle_t bindingHandle,
     return kRpcSuccess;
 }
 
+bool IsRpcCallerAdministrator(handle_t bindingHandle)
+{
+    if (RpcImpersonateClient(bindingHandle) != RPC_S_OK)
+    {
+        return false;
+    }
+
+    HANDLE token = nullptr;
+    const BOOL tokenOpened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE, TRUE, &token);
+    RevertToSelf();
+    if (!tokenOpened || token == nullptr)
+    {
+        return false;
+    }
+
+    SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+    PSID administratorsSid = nullptr;
+    BOOL isMember = FALSE;
+    if (AllocateAndInitializeSid(
+        &ntAuthority,
+        2,
+        SECURITY_BUILTIN_DOMAIN_RID,
+        DOMAIN_ALIAS_RID_ADMINS,
+        0, 0, 0, 0, 0, 0,
+        &administratorsSid))
+    {
+        CheckTokenMembership(token, administratorsSid, &isMember);
+        FreeSid(administratorsSid);
+    }
+
+    CloseHandle(token);
+    return isMember == TRUE;
+}
+
 extern "C" void RpcStopService(handle_t bindingHandle)
 {
-    UNREFERENCED_PARAMETER(bindingHandle);
+    if (!IsRpcCallerAdministrator(bindingHandle))
+    {
+        return;
+    }
+
     QueueServiceStop();
 }
 
@@ -2608,6 +3415,8 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
 
     ZeroMemory(&g_ServiceStatus, sizeof(g_ServiceStatus));
     g_ServiceStatus.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+
+    ProtectCurrentServiceProcessFromUserTermination();
     g_ServiceStatus.dwServiceSpecificExitCode = 0;
 
     SetServiceStatusState(SERVICE_START_PENDING, NO_ERROR, 30000);
@@ -2617,13 +3426,20 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
     g_LicenseWorkerEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_ScheduledScanWorkerEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_MonitorWorkerEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_AvUpdateWorkerEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
     if (g_StopEvent == nullptr ||
         g_AuthWorkerEvent == nullptr ||
         g_LicenseWorkerEvent == nullptr ||
         g_ScheduledScanWorkerEvent == nullptr ||
-        g_MonitorWorkerEvent == nullptr)
+        g_MonitorWorkerEvent == nullptr ||
+        g_AvUpdateWorkerEvent == nullptr)
     {
+        if (g_AvUpdateWorkerEvent != nullptr)
+        {
+            CloseHandle(g_AvUpdateWorkerEvent);
+            g_AvUpdateWorkerEvent = nullptr;
+        }
         if (g_MonitorWorkerEvent != nullptr)
         {
             CloseHandle(g_MonitorWorkerEvent);
@@ -2658,11 +3474,13 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
     g_LicenseWorkerThread = CreateThread(nullptr, 0, LicenseWorkerProc, nullptr, 0, nullptr);
     g_ScheduledScanWorkerThread = CreateThread(nullptr, 0, ScheduledScanWorkerProc, nullptr, 0, nullptr);
     g_MonitorWorkerThread = CreateThread(nullptr, 0, MonitorWorkerProc, nullptr, 0, nullptr);
+    g_AvUpdateWorkerThread = CreateThread(nullptr, 0, AvUpdateWorkerProc, nullptr, 0, nullptr);
 
     if (g_AuthWorkerThread == nullptr ||
         g_LicenseWorkerThread == nullptr ||
         g_ScheduledScanWorkerThread == nullptr ||
-        g_MonitorWorkerThread == nullptr)
+        g_MonitorWorkerThread == nullptr ||
+        g_AvUpdateWorkerThread == nullptr)
     {
         if (g_StopEvent != nullptr)
         {
@@ -2684,18 +3502,25 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
             CloseHandle(g_ScheduledScanWorkerThread);
             g_ScheduledScanWorkerThread = nullptr;
         }
+        if (g_AvUpdateWorkerThread != nullptr)
+        {
+            CloseHandle(g_AvUpdateWorkerThread);
+            g_AvUpdateWorkerThread = nullptr;
+        }
         if (g_MonitorWorkerThread != nullptr)
         {
             CloseHandle(g_MonitorWorkerThread);
             g_MonitorWorkerThread = nullptr;
         }
 
+        CloseHandle(g_AvUpdateWorkerEvent);
         CloseHandle(g_MonitorWorkerEvent);
         CloseHandle(g_ScheduledScanWorkerEvent);
         CloseHandle(g_LicenseWorkerEvent);
         CloseHandle(g_AuthWorkerEvent);
         CloseHandle(g_StopEvent);
 
+        g_AvUpdateWorkerEvent = nullptr;
         g_MonitorWorkerEvent = nullptr;
         g_ScheduledScanWorkerEvent = nullptr;
         g_LicenseWorkerEvent = nullptr;
@@ -2714,23 +3539,29 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
         SignalLicenseWorker();
         SignalScheduledScanWorker();
         SignalMonitorWorker();
+        SignalAvUpdateWorker();
         WaitForSingleObject(g_AuthWorkerThread, 5000);
         WaitForSingleObject(g_LicenseWorkerThread, 5000);
         WaitForSingleObject(g_ScheduledScanWorkerThread, 5000);
         WaitForSingleObject(g_MonitorWorkerThread, 5000);
+        WaitForSingleObject(g_AvUpdateWorkerThread, 5000);
         CloseHandle(g_AuthWorkerThread);
         CloseHandle(g_LicenseWorkerThread);
         CloseHandle(g_ScheduledScanWorkerThread);
         CloseHandle(g_MonitorWorkerThread);
+        CloseHandle(g_AvUpdateWorkerThread);
         g_AuthWorkerThread = nullptr;
         g_LicenseWorkerThread = nullptr;
         g_ScheduledScanWorkerThread = nullptr;
         g_MonitorWorkerThread = nullptr;
+        g_AvUpdateWorkerThread = nullptr;
+        CloseHandle(g_AvUpdateWorkerEvent);
         CloseHandle(g_MonitorWorkerEvent);
         CloseHandle(g_ScheduledScanWorkerEvent);
         CloseHandle(g_LicenseWorkerEvent);
         CloseHandle(g_AuthWorkerEvent);
         CloseHandle(g_StopEvent);
+        g_AvUpdateWorkerEvent = nullptr;
         g_MonitorWorkerEvent = nullptr;
         g_ScheduledScanWorkerEvent = nullptr;
         g_LicenseWorkerEvent = nullptr;
@@ -2740,6 +3571,7 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
         return;
     }
 
+    LoadAvDatabaseNow();
     SetServiceStatusState(SERVICE_RUNNING, NO_ERROR, 0);
     LaunchForAllSessions();
 
@@ -2753,6 +3585,7 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
     SignalLicenseWorker();
     SignalScheduledScanWorker();
     SignalMonitorWorker();
+    SignalAvUpdateWorker();
 
     if (g_AuthWorkerThread != nullptr)
     {
@@ -2780,6 +3613,19 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
         WaitForSingleObject(g_MonitorWorkerThread, 5000);
         CloseHandle(g_MonitorWorkerThread);
         g_MonitorWorkerThread = nullptr;
+    }
+
+    if (g_AvUpdateWorkerThread != nullptr)
+    {
+        WaitForSingleObject(g_AvUpdateWorkerThread, 5000);
+        CloseHandle(g_AvUpdateWorkerThread);
+        g_AvUpdateWorkerThread = nullptr;
+    }
+
+    if (g_AvUpdateWorkerEvent != nullptr)
+    {
+        CloseHandle(g_AvUpdateWorkerEvent);
+        g_AvUpdateWorkerEvent = nullptr;
     }
 
     if (g_MonitorWorkerEvent != nullptr)

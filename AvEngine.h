@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include <cstdint>
 #include <map>
@@ -54,6 +54,7 @@ namespace AvEngine
     };
 
     bool BuildDatabaseFromJson(const std::wstring& json, AvDatabase& database, std::wstring& errorMessage);
+    bool BuildDatabaseFromRecords(const std::vector<AvRecord>& records, const std::wstring& releaseDate, AvDatabase& database, std::wstring& errorMessage);
     FileScanResult ScanFile(const AvDatabase& database, const std::wstring& filePath);
     std::wstring ScanDirectory(const AvDatabase& database, const std::wstring& directoryPath);
     std::wstring ScanFixedDrives(const AvDatabase& database);

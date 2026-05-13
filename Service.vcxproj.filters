@@ -16,14 +16,23 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="ServiceControlRpc_s.c"><Filter>Исходные файлы</Filter></ClCompile>
+    <ClCompile Include="AvDatabaseStorage.cpp"><Filter>Исходные файлы</Filter></ClCompile>
     <ClCompile Include="AvEngine.cpp"><Filter>Исходные файлы</Filter></ClCompile>
+    <ClCompile Include="SignatureVerifier.cpp"><Filter>Исходные файлы</Filter></ClCompile>
     <ClCompile Include="ZIoVPO_service.cpp"><Filter>Исходные файлы</Filter></ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="AvDatabaseStorage.h"><Filter>Файлы заголовков</Filter></ClInclude>
     <ClInclude Include="AvEngine.h"><Filter>Файлы заголовков</Filter></ClInclude>
+    <ClInclude Include="SignatureVerifier.h"><Filter>Файлы заголовков</Filter></ClInclude>
     <ClInclude Include="ZIoVPO_service.h"><Filter>Файлы заголовков</Filter></ClInclude>
   </ItemGroup>
   <ItemGroup>
     <Midl Include="ServiceControlRpc.idl"><Filter>Исходные файлы</Filter></Midl>
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="signature_public.pem"><Filter>Файлы ресурсов</Filter></Content>
+    <Content Include="DefaultAvDb\manifest.bin"><Filter>Файлы ресурсов</Filter></Content>
+    <Content Include="DefaultAvDb\data.bin"><Filter>Файлы ресурсов</Filter></Content>
   </ItemGroup>
 </Project>

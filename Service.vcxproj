@@ -157,16 +157,31 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="AvDatabaseStorage.cpp" />
     <ClCompile Include="AvEngine.cpp" />
     <ClCompile Include="ServiceControlRpc_s.c" />
+    <ClCompile Include="SignatureVerifier.cpp" />
     <ClCompile Include="ZIoVPO_service.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="AvDatabaseStorage.h" />
     <ClInclude Include="AvEngine.h" />
+    <ClInclude Include="SignatureVerifier.h" />
     <ClInclude Include="ZIoVPO_service.h" />
   </ItemGroup>
   <ItemGroup>
     <Midl Include="ServiceControlRpc.idl" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="signature_public.pem">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="DefaultAvDb\manifest.bin">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="DefaultAvDb\data.bin">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets" />

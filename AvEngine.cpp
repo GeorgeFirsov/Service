@@ -640,6 +640,34 @@ namespace AvEngine
         return true;
     }
 
+
+    bool BuildDatabaseFromRecords(const std::vector<AvRecord>& records, const std::wstring& releaseDate, AvDatabase& database, std::wstring& errorMessage)
+    {
+        database = {};
+        database.loaded = true;
+        database.releaseDate = releaseDate.empty() ? L"-" : releaseDate;
+
+        for (const AvRecord& record : records)
+        {
+            if (record.objectType == ObjectType::Unknown)
+            {
+                continue;
+            }
+            if (record.objectSignatureLength < kPrefixLength || record.objectSignature.size() != kSha256Length)
+            {
+                errorMessage = L"Antivirus database record has invalid signature fields.";
+                database = {};
+                return false;
+            }
+
+            database.recordsByPrefix[record.objectSignaturePrefix].push_back(record);
+            ++database.recordCount;
+        }
+
+        BuildAhoTrie(database);
+        return true;
+    }
+
     FileScanResult ScanFile(const AvDatabase& database, const std::wstring& filePath)
     {
         FileScanResult result;
