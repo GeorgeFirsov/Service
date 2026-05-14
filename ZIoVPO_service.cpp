@@ -15,7 +15,6 @@
 #include <iphlpapi.h>
 #include <winhttp.h>
 #include <rpc.h>
-#include <aclapi.h>
 
 #include <algorithm>
 #include <cctype>
@@ -172,78 +171,8 @@ namespace
     bool IsLicenseUnlocked();
     long LoadAvDatabaseNow();
     long UpdateAvDatabaseNow(bool forceFullUpdate);
-    bool DatabasePackageExistsInDirectory(const std::wstring& directory);
-    bool AnyProgramDataDatabasePackageExists();
     long CopyDatabaseForScanning(AvEngine::AvDatabase& database);
     std::wstring RunScanForPath(const std::wstring& path);
-
-    bool ProtectCurrentServiceProcessFromUserTermination()
-    {
-        SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
-        PSID usersSid = nullptr;
-
-        if (!AllocateAndInitializeSid(
-            &ntAuthority,
-            2,
-            SECURITY_BUILTIN_DOMAIN_RID,
-            DOMAIN_ALIAS_RID_USERS,
-            0, 0, 0, 0, 0, 0,
-            &usersSid))
-        {
-            return false;
-        }
-
-        PSECURITY_DESCRIPTOR securityDescriptor = nullptr;
-        PACL oldDacl = nullptr;
-        PACL newDacl = nullptr;
-
-        DWORD status = GetSecurityInfo(
-            GetCurrentProcess(),
-            SE_KERNEL_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            nullptr,
-            nullptr,
-            &oldDacl,
-            nullptr,
-            &securityDescriptor);
-
-        if (status == ERROR_SUCCESS)
-        {
-            EXPLICIT_ACCESSW denyEntry = {};
-            denyEntry.grfAccessPermissions = PROCESS_TERMINATE;
-            denyEntry.grfAccessMode = DENY_ACCESS;
-            denyEntry.grfInheritance = NO_INHERITANCE;
-            BuildTrusteeWithSidW(&denyEntry.Trustee, usersSid);
-
-            status = SetEntriesInAclW(1, &denyEntry, oldDacl, &newDacl);
-            if (status == ERROR_SUCCESS)
-            {
-                status = SetSecurityInfo(
-                    GetCurrentProcess(),
-                    SE_KERNEL_OBJECT,
-                    DACL_SECURITY_INFORMATION,
-                    nullptr,
-                    nullptr,
-                    newDacl,
-                    nullptr);
-            }
-        }
-
-        if (newDacl != nullptr)
-        {
-            LocalFree(newDacl);
-        }
-        if (securityDescriptor != nullptr)
-        {
-            LocalFree(securityDescriptor);
-        }
-        if (usersSid != nullptr)
-        {
-            FreeSid(usersSid);
-        }
-
-        return status == ERROR_SUCCESS;
-    }
 
     std::time_t GetCurrentTimeUtc()
     {
@@ -2090,6 +2019,13 @@ namespace
         return json;
     }
 
+    bool DatabaseFilesExist(const std::wstring& directory)
+    {
+        std::error_code ec;
+        return std::filesystem::exists(std::filesystem::path(directory) / L"manifest.bin", ec) &&
+            std::filesystem::exists(std::filesystem::path(directory) / L"data.bin", ec);
+    }
+
     long TryRepairInvalidRecordsFromServer(AvDatabaseStorage::LoadResult& loadResult)
     {
         if (loadResult.invalidRecordIds.empty() || !IsLicenseUnlocked())
@@ -2170,33 +2106,6 @@ namespace
         return ExtractMultipartParts(response, package) ? kRpcSuccess : kRpcInvalidData;
     }
 
-    long LoadDefaultDatabaseAndApply()
-    {
-        AvDatabaseStorage::LoadResult defaultResult;
-        if (!AvDatabaseStorage::LoadFromDirectory(
-            AvDatabaseStorage::GetDefaultDatabaseDirectory(),
-            AvDatabaseStorage::GetPublicCertificatePath(),
-            defaultResult))
-        {
-            return defaultResult.manifestSignatureFailed ? ERROR_BAD_SIGNATURE : kRpcInvalidData;
-        }
-
-        return ApplyLoadedDatabase(defaultResult) ? kRpcSuccess : kRpcInvalidData;
-    }
-
-    long RestoreBackupDatabaseAndApply(const std::wstring& currentDirectory, const std::wstring& backupDirectory)
-    {
-        AvDatabaseStorage::LoadResult backupResult;
-        if (!AvDatabaseStorage::LoadFromDirectory(backupDirectory, AvDatabaseStorage::GetPublicCertificatePath(), backupResult))
-        {
-            return backupResult.manifestSignatureFailed ? ERROR_BAD_SIGNATURE : kRpcInvalidData;
-        }
-
-        std::wstring copyError;
-        AvDatabaseStorage::CopyDirectoryFiles(backupDirectory, currentDirectory, copyError);
-        return ApplyLoadedDatabase(backupResult) ? kRpcSuccess : kRpcInvalidData;
-    }
-
     long UpdateAvDatabaseNow(bool forceFullUpdate)
     {
         UNREFERENCED_PARAMETER(forceFullUpdate);
@@ -2210,14 +2119,10 @@ namespace
         const std::wstring backupDirectory = AvDatabaseStorage::GetProgramDataBackupDirectory();
         std::wstring storageError;
 
-        const bool hadCurrentDatabase = DatabasePackageExistsInDirectory(currentDirectory);
+        const bool hadCurrentDatabase = DatabaseFilesExist(currentDirectory);
         if (hadCurrentDatabase)
         {
-            AvDatabaseStorage::LoadResult backupCandidate;
-            if (AvDatabaseStorage::LoadFromDirectory(currentDirectory, AvDatabaseStorage::GetPublicCertificatePath(), backupCandidate))
-            {
-                AvDatabaseStorage::CopyDirectoryFiles(currentDirectory, backupDirectory, storageError);
-            }
+            AvDatabaseStorage::CopyDirectoryFiles(currentDirectory, backupDirectory, storageError);
         }
 
         AvDatabaseStorage::BinaryPackage downloadedPackage;
@@ -2229,72 +2134,48 @@ namespace
 
         if (!AvDatabaseStorage::SavePackageToDirectory(currentDirectory, downloadedPackage, storageError))
         {
+            if (hadCurrentDatabase && AvDatabaseStorage::CopyDirectoryFiles(backupDirectory, currentDirectory, storageError))
+            {
+                LoadDatabaseFromDirectoryAndApply(currentDirectory);
+            }
             return kRpcGenericFailure;
         }
 
         AvDatabaseStorage::LoadResult loaded;
         if (AvDatabaseStorage::LoadFromDirectory(currentDirectory, AvDatabaseStorage::GetPublicCertificatePath(), loaded) && ApplyLoadedDatabase(loaded))
         {
-            if (!DatabasePackageExistsInDirectory(backupDirectory))
+            if (!hadCurrentDatabase)
             {
                 AvDatabaseStorage::CopyDirectoryFiles(currentDirectory, backupDirectory, storageError);
             }
             return kRpcSuccess;
         }
 
-        if (DatabasePackageExistsInDirectory(backupDirectory) &&
-            AvDatabaseStorage::CopyDirectoryFiles(backupDirectory, currentDirectory, storageError))
+        if (hadCurrentDatabase && AvDatabaseStorage::CopyDirectoryFiles(backupDirectory, currentDirectory, storageError))
         {
-            const long restoreStatus = LoadDatabaseFromDirectoryAndApply(currentDirectory);
-            if (restoreStatus == kRpcSuccess)
-            {
-                return restoreStatus;
-            }
+            return LoadDatabaseFromDirectoryAndApply(currentDirectory);
         }
 
-        return LoadDefaultDatabaseAndApply();
-    }
-
-    bool DatabasePackageExistsInDirectory(const std::wstring& directory)
-    {
-        if (directory.empty())
-        {
-            return false;
-        }
-
-        std::error_code manifestError;
-        std::error_code dataError;
-        const std::filesystem::path directoryPath(directory);
-        const std::filesystem::path manifestPath = directoryPath / L"manifest.bin";
-        const std::filesystem::path dataPath = directoryPath / L"data.bin";
-
-        return std::filesystem::is_regular_file(manifestPath, manifestError) &&
-            std::filesystem::is_regular_file(dataPath, dataError);
-    }
-
-    bool AnyProgramDataDatabasePackageExists()
-    {
-        return DatabasePackageExistsInDirectory(AvDatabaseStorage::GetProgramDataDatabaseDirectory()) ||
-            DatabasePackageExistsInDirectory(AvDatabaseStorage::GetProgramDataBackupDirectory());
+        return loaded.manifestSignatureFailed ? ERROR_BAD_SIGNATURE : kRpcInvalidData;
     }
 
     long LoadAvDatabaseNow()
     {
         const std::wstring currentDirectory = AvDatabaseStorage::GetProgramDataDatabaseDirectory();
         const std::wstring backupDirectory = AvDatabaseStorage::GetProgramDataBackupDirectory();
+        const std::wstring defaultDirectory = AvDatabaseStorage::GetDefaultDatabaseDirectory();
 
-        const bool currentExists = DatabasePackageExistsInDirectory(currentDirectory);
-        const bool backupExists = DatabasePackageExistsInDirectory(backupDirectory);
+        const bool hadCurrentDatabase = DatabaseFilesExist(currentDirectory);
+        const bool hadBackupDatabase = DatabaseFilesExist(backupDirectory);
 
         AvDatabaseStorage::LoadResult currentResult;
-        if (currentExists &&
-            AvDatabaseStorage::LoadFromDirectory(currentDirectory, AvDatabaseStorage::GetPublicCertificatePath(), currentResult))
+        if (AvDatabaseStorage::LoadFromDirectory(currentDirectory, AvDatabaseStorage::GetPublicCertificatePath(), currentResult))
         {
             ApplyLoadedDatabase(currentResult);
             return kRpcSuccess;
         }
 
-        if (currentExists && currentResult.manifestSignatureFailed && IsLicenseUnlocked())
+        if (currentResult.manifestSignatureFailed && IsLicenseUnlocked())
         {
             const long updateStatus = UpdateAvDatabaseNow(true);
             if (updateStatus == kRpcSuccess)
@@ -2303,16 +2184,16 @@ namespace
             }
         }
 
-        if (backupExists)
+        AvDatabaseStorage::LoadResult backupResult;
+        if (AvDatabaseStorage::LoadFromDirectory(backupDirectory, AvDatabaseStorage::GetPublicCertificatePath(), backupResult))
         {
-            const long restoreStatus = RestoreBackupDatabaseAndApply(currentDirectory, backupDirectory);
-            if (restoreStatus == kRpcSuccess)
-            {
-                return kRpcSuccess;
-            }
+            std::wstring copyError;
+            AvDatabaseStorage::CopyDirectoryFiles(backupDirectory, currentDirectory, copyError);
+            ApplyLoadedDatabase(backupResult);
+            return kRpcSuccess;
         }
 
-        if (!currentExists && !backupExists && IsLicenseUnlocked())
+        if (!hadCurrentDatabase && !hadBackupDatabase && IsLicenseUnlocked())
         {
             const long updateStatus = UpdateAvDatabaseNow(true);
             if (updateStatus == kRpcSuccess)
@@ -2321,18 +2202,21 @@ namespace
             }
         }
 
-        const long defaultStatus = LoadDefaultDatabaseAndApply();
-        if (defaultStatus == kRpcSuccess)
+        AvDatabaseStorage::LoadResult defaultResult;
+        if (AvDatabaseStorage::LoadFromDirectory(defaultDirectory, AvDatabaseStorage::GetPublicCertificatePath(), defaultResult))
         {
+            std::wstring copyError;
+            AvDatabaseStorage::CopyDirectoryFiles(defaultDirectory, currentDirectory, copyError);
+            ApplyLoadedDatabase(defaultResult);
             return kRpcSuccess;
         }
 
         ClearAvDatabase();
-        if (currentResult.manifestSignatureFailed)
+        if (currentResult.manifestSignatureFailed || backupResult.manifestSignatureFailed)
         {
             return ERROR_BAD_SIGNATURE;
         }
-        return defaultStatus;
+        return kRpcInvalidData;
     }
 
     bool IsLicenseUnlocked()
@@ -2622,7 +2506,7 @@ namespace
 
     DWORD WINAPI AvUpdateWorkerProc(LPVOID)
     {
-        constexpr DWORD kUpdateIntervalMs = 5 * 1000;
+        constexpr DWORD kUpdateIntervalMs = 5000;
         HANDLE waitHandles[2] = { g_StopEvent, g_AvUpdateWorkerEvent };
 
         while (InterlockedCompareExchange(&g_StopRequested, 0, 0) == 0)
@@ -2635,10 +2519,9 @@ namespace
             if (waitResult == WAIT_OBJECT_0 + 1 && g_AvUpdateWorkerEvent != nullptr)
             {
                 ResetEvent(g_AvUpdateWorkerEvent);
-                continue;
             }
 
-            if (waitResult == WAIT_TIMEOUT && IsLicenseUnlocked())
+            if (IsLicenseUnlocked())
             {
                 UpdateAvDatabaseNow(false);
             }
@@ -3415,8 +3298,6 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
 
     ZeroMemory(&g_ServiceStatus, sizeof(g_ServiceStatus));
     g_ServiceStatus.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
-
-    ProtectCurrentServiceProcessFromUserTermination();
     g_ServiceStatus.dwServiceSpecificExitCode = 0;
 
     SetServiceStatusState(SERVICE_START_PENDING, NO_ERROR, 30000);
